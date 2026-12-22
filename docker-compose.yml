@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mi_potrero_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mipotrero}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mipotrero_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-mi_potrero}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - mi_potrero_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mipotrero} -d ${POSTGRES_DB:-mi_potrero}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mi_potrero_pgdata:
+    name: mi_potrero_pgdata

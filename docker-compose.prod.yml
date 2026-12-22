@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mi_potrero_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mipotrero}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Definir POSTGRES_PASSWORD en .env}
+      POSTGRES_DB: ${POSTGRES_DB:-mi_potrero}
+    volumes:
+      - mi_potrero_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mipotrero} -d ${POSTGRES_DB:-mi_potrero}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    container_name: mi_potrero_server
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "4000:4000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-mipotrero}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-mi_potrero}?schema=public
+      PORT: 4000
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Definir ADMIN_PASSWORD en .env}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      ALIAS_PAGO: ${ALIAS_PAGO:-mi.potrero}
+      MONTO_SENA: ${MONTO_SENA:-3000}
+      TITULAR_CUENTA: ${TITULAR_CUENTA:-Mi Potrero Fútbol}
+      HORAS_LIMITE_BAJA: ${HORAS_LIMITE_BAJA:-24}
+      WHATSAPP_ENABLED: "true"
+      GRUPO_PERMITIDO_JID: ${GRUPO_PERMITIDO_JID:-}
+      ADMIN_NOTIFY_PHONE: ${ADMIN_NOTIFY_PHONE:-}
+      BAILEYS_AUTH_DIR: /data/baileys_auth
+      STORAGE_DIR: /data/comprobantes
+    volumes:
+      - mi_potrero_bot_data:/data
+
+volumes:
+  mi_potrero_pgdata:
+  mi_potrero_bot_data:

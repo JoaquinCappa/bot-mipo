@@ -1,0 +1,98 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum FormatoJuego {
+  F5
+  F7
+
+  @@map("formato_juego")
+}
+
+enum EtiquetaJugador {
+  nuevo
+  cumplidor
+  advertido
+  lista_negra
+
+  @@map("etiqueta_jugador")
+}
+
+enum EstadoPartido {
+  abierto
+  completo
+  finalizado
+  cancelado
+
+  @@map("estado_partido")
+}
+
+enum EstadoPago {
+  pendiente
+  por_revisar
+  pagado
+
+  @@map("estado_pago")
+}
+
+model Jugador {
+  id            String          @id @default(uuid()) @db.Uuid
+  telefono      String          @unique @db.VarChar(30)
+  whatsapp_lid  String?         @unique @db.VarChar(60)
+  nombre        String          @db.VarChar(120)
+  formato       FormatoJuego    @default(F5)
+  asistencias   Int             @default(0)
+  bajas_tardias Int             @default(0)
+  etiqueta      EtiquetaJugador @default(nuevo)
+  created_at    DateTime        @default(now()) @db.Timestamptz(6)
+  updated_at    DateTime        @updatedAt @db.Timestamptz(6)
+
+  inscripciones Inscripcion[]
+
+  @@index([formato, etiqueta])
+  @@map("jugadores")
+}
+
+model Partido {
+  id             String        @id @default(uuid()) @db.Uuid
+  fecha_hora     DateTime      @db.Timestamptz(6)
+  cancha         String        @db.VarChar(150)
+  formato        FormatoJuego
+  cupos          Int
+  costo_turno    Decimal       @db.Decimal(10, 2)
+  precio_jugador Decimal       @db.Decimal(10, 2)
+  estado         EstadoPartido @default(abierto)
+  created_at     DateTime      @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime      @updatedAt @db.Timestamptz(6)
+
+  inscripciones Inscripcion[]
+
+  @@index([estado, fecha_hora])
+  @@map("partidos")
+}
+
+model Inscripcion {
+  id              String     @id @default(uuid()) @db.Uuid
+  partido_id      String     @db.Uuid
+  jugador_id      String     @db.Uuid
+  estado_pago     EstadoPago @default(pendiente)
+  comprobante_url String?    @db.Text
+  activa          Boolean    @default(true)
+  baja_at         DateTime?  @db.Timestamptz(6)
+  fue_baja_tardia Boolean    @default(false)
+  created_at      DateTime   @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime   @updatedAt @db.Timestamptz(6)
+
+  partido Partido @relation(fields: [partido_id], references: [id], onDelete: Cascade)
+  jugador Jugador @relation(fields: [jugador_id], references: [id], onDelete: Restrict)
+
+  @@unique([partido_id, jugador_id])
+  @@index([partido_id, activa])
+  @@index([jugador_id, activa])
+  @@map("inscripciones")
+}

@@ -1,0 +1,211 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
+import {
+  CalendarDays,
+  LogOut,
+  QrCode,
+  Smartphone,
+  Trophy,
+  Users,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type { BotStatusDTO } from '@mi-potrero/shared';
+import { api } from '@/lib/api';
+
+export function AdminShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [botStatus, setBotStatus] = useState<BotStatusDTO | null>(null);
+  const [botError, setBotError] = useState(false);
+  const [showQrModal, setShowQrModal] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    async function loadBot() {
+      try {
+        const status = await api.getBotStatus();
+        if (active) {
+          setBotStatus(status);
+          setBotError(false);
+        }
+      } catch {
+        if (active) setBotError(true);
+      }
+    }
+
+    void loadBot();
+    const timer = setInterval(loadBot, 6000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  async function handleLogout() {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    router.push('/login');
+    router.refresh();
+  }
+
+  const navItems = [
+    {
+      href: '/partidos',
+      label: 'Tablero de Partidos',
+      icon: CalendarDays,
+      active: pathname.startsWith('/partidos'),
+    },
+    {
+      href: '/jugadores',
+      label: 'CRM de Jugadores',
+      icon: Users,
+      active: pathname.startsWith('/jugadores'),
+    },
+  ];
+
+  return (
+    <div className="min-h-screen flex flex-col md:flex-row bg-slate-50">
+      {/* Sidebar */}
+      <aside className="w-full md:w-64 bg-potrero-950 text-white flex flex-col justify-between shrink-0">
+        <div>
+          <div className="px-5 py-5 border-b border-emerald-900/60 flex items-center gap-3">
+            <div className="h-10 w-10 rounded-xl bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center">
+              <Trophy className="h-5 w-5 text-emerald-300" />
+            </div>
+            <div>
+              <span className="font-bold text-base tracking-tight block">
+                Mi Potrero
+              </span>
+              <span className="text-xs text-emerald-300/80 block">
+                Gestión & Bot WhatsApp
+              </span>
+            </div>
+          </div>
+
+          <nav className="p-3 space-y-1.5">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={`flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                    item.active
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-emerald-100/80 hover:bg-emerald-900/50 hover:text-white'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </Link>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Estado del Bot y Logout */}
+        <div className="p-3 border-t border-emerald-900/60 space-y-2.5">
+          <div className="rounded-xl bg-emerald-900/40 border border-emerald-800/60 p-3 text-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-emerald-200/80 font-medium">Bot WhatsApp</span>
+              {botError ? (
+                <span className="inline-flex items-center gap-1 text-rose-300 font-semibold">
+                  <WifiOff className="h-3.5 w-3.5" /> API Offline
+                </span>
+              ) : botStatus?.connected ? (
+                <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
+                  <Wifi className="h-3.5 w-3.5" /> Conectado
+                </span>
+              ) : botStatus?.state === 'qr_ready' ? (
+                <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
+                  <QrCode className="h-3.5 w-3.5" /> Esperando QR
+                </span>
+              ) : (
+                <span className="text-slate-300">
+                  {botStatus?.state === 'disabled' ? 'Deshabilitado' : 'Conectando...'}
+                </span>
+              )}
+            </div>
+
+            {botStatus?.phoneNumber && (
+              <div className="flex items-center gap-1.5 text-emerald-100/90 truncate">
+                <Smartphone className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <span>+{botStatus.phoneNumber}</span>
+              </div>
+            )}
+
+            {botStatus?.aliasPago && (
+              <div className="text-[11px] text-emerald-200/70 truncate">
+                Alias: <span className="font-mono text-emerald-200">{botStatus.aliasPago}</span>
+              </div>
+            )}
+
+            {botStatus?.state === 'qr_ready' && botStatus.qrDataUrl && (
+              <button
+                type="button"
+                onClick={() => setShowQrModal(true)}
+                className="w-full mt-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold py-1.5 px-2.5 text-xs transition-colors"
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                Ver QR para vincular
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-emerald-200/80 hover:text-white hover:bg-emerald-900/50 transition-colors"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Cerrar sesión
+          </button>
+        </div>
+      </aside>
+
+      {/* Contenido principal */}
+      <main className="flex-1 min-w-0 p-4 md:p-7 max-w-7xl mx-auto w-full">
+        {children}
+      </main>
+
+      {/* Modal de QR de WhatsApp */}
+      {showQrModal && botStatus?.qrDataUrl && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 space-y-4 text-center">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-slate-900 text-base">
+                Vincular Bot de WhatsApp
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowQrModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Abrí WhatsApp en el teléfono del bot → <b>Dispositivos vinculados</b> →{' '}
+              <b>Vincular un dispositivo</b> y escaneá este código:
+            </p>
+            <div className="flex justify-center p-3 bg-slate-50 rounded-xl border border-slate-200">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={botStatus.qrDataUrl}
+                alt="Código QR WhatsApp Baileys"
+                className="w-60 h-60"
+              />
+            </div>
+            <p className="text-[11px] text-slate-500">
+              El código se actualiza automáticamente si expira.
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,23 @@
+{
+  "name": "mi-potrero",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sistema interno de gestion de partidos amateur Mi Potrero (Bot WhatsApp + API Express + Panel Next.js)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:server": "npm run dev --workspace=@mi-potrero/server",
+    "dev:web": "npm run dev --workspace=@mi-potrero/web",
+    "build:shared": "npm run build --workspace=@mi-potrero/shared",
+    "build": "npm run build --workspace=@mi-potrero/shared && npm run build --workspace=@mi-potrero/server && npm run build --workspace=@mi-potrero/web",
+    "typecheck": "npm run typecheck --workspace=@mi-potrero/shared && npm run typecheck --workspace=@mi-potrero/server && npm run typecheck --workspace=@mi-potrero/web",
+    "db:up": "docker compose up -d",
+    "db:down": "docker compose down",
+    "db:local": "\"C:\\Program Files\\PostgreSQL\\18\\bin\\postgres.exe\" -D \"%LOCALAPPDATA%\\mi-potrero\\pgdata\" -p 5433",
+    "db:migrate": "npm run db:migrate --workspace=@mi-potrero/server",
+    "db:push": "npm run db:push --workspace=@mi-potrero/server",
+    "db:seed": "npm run db:seed --workspace=@mi-potrero/server"
+  }
+}
