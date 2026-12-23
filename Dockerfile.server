@@ -32,4 +32,4 @@ RUN mkdir -p /data/baileys_auth /data/comprobantes
 
 EXPOSE 4000
 
-CMD ["sh", "-c", "npx --workspace=@mi-potrero/server prisma migrate deploy && node apps/server/dist/index.js"]
+CMD ["node", "--max-old-space-size=384", "apps/server/dist/index.js"]

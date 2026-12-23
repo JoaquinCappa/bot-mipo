@@ -59,16 +59,14 @@ export async function clearPostgresAuthState(): Promise<void> {
   );
 }
 
-/**
- * Si la tabla aún no tiene sesión pero existe una carpeta local con creds.json,
- * importa todos los archivos de sesión a PostgreSQL automáticamente.
- */
 async function importLocalAuthFolderIfPresent(localFolder: string): Promise<void> {
   try {
     const files = await fs.readdir(localFolder);
     if (!files.includes('creds.json')) return;
 
-    console.log(`🔄 [Baileys] Importando sesión existente (${files.length} archivos) hacia PostgreSQL...`);
+    console.log(
+      `🔄 [Baileys] Importando sesión existente (${files.length} archivos) hacia PostgreSQL...`
+    );
     for (const file of files) {
       if (!file.endsWith('.json')) continue;
       const rawContent = await fs.readFile(path.join(localFolder, file), 'utf-8');
@@ -83,7 +81,7 @@ async function importLocalAuthFolderIfPresent(localFolder: string): Promise<void
     }
     console.log('✅ [Baileys] Sesión de WhatsApp migrada a PostgreSQL exitosamente.');
   } catch {
-    // Carpeta local no existe (ej: entorno cloud limpio), se generará QR normal
+    // Entorno cloud sin carpeta local
   }
 }
 
@@ -110,59 +108,87 @@ export async function usePostgresAuthState(localFallbackDir?: string): Promise<{
           const data: { [id: string]: SignalDataTypeMap[T] } = {};
           if (ids.length === 0) return data;
 
-          const keyMap = new Map<string, string>();
-          for (const id of ids) {
-            keyMap.set(toDbKey(`${type}-${id}.json`), id);
-          }
-
-          const dbKeys = Array.from(keyMap.keys());
-          const rows = await prisma.$queryRaw<Array<{ key: string; value: string }>>`
-            SELECT key, value FROM _sys_kv_store WHERE key = ANY(${dbKeys}::text[])
-          `;
-
-          for (const row of rows) {
-            const originalId = keyMap.get(row.key);
-            if (!originalId) continue;
-            try {
-              let parsed = JSON.parse(row.value, BufferJSON.reviver);
-              if (type === 'app-state-sync-key' && parsed) {
-                parsed = proto.Message.AppStateSyncKeyData.fromObject(parsed);
-              }
-              data[originalId] = parsed;
-            } catch {
-              // Ignorar clave corrupta individual
+          try {
+            const keyMap = new Map<string, string>();
+            for (const id of ids) {
+              keyMap.set(toDbKey(`${type}-${id}.json`), id);
             }
+
+            const dbKeys = Array.from(keyMap.keys());
+            const rows = await prisma.$queryRaw<Array<{ key: string; value: string }>>`
+              SELECT key, value FROM _sys_kv_store WHERE key = ANY(${dbKeys}::text[])
+            `;
+
+            for (const row of rows) {
+              const originalId = keyMap.get(row.key);
+              if (!originalId) continue;
+              try {
+                let parsed = JSON.parse(row.value, BufferJSON.reviver);
+                if (type === 'app-state-sync-key' && parsed) {
+                  parsed = proto.Message.AppStateSyncKeyData.fromObject(parsed);
+                }
+                data[originalId] = parsed;
+              } catch {
+                // Ignorar clave corrupta individual
+              }
+            }
+          } catch (err) {
+            console.error('[Baileys PG Auth] Error en keys.get:', err);
           }
 
           return data;
         },
         set: async (data) => {
-          const ops: Promise<unknown>[] = [];
+          try {
+            const upserts: Array<{ key: string; value: string }> = [];
+            const deletes: string[] = [];
 
-          for (const category of Object.keys(data) as Array<keyof SignalDataTypeMap>) {
-            const categoryMap = data[category];
-            if (!categoryMap) continue;
+            for (const category of Object.keys(data) as Array<keyof SignalDataTypeMap>) {
+              const categoryMap = data[category];
+              if (!categoryMap) continue;
 
-            for (const id of Object.keys(categoryMap)) {
-              const value = categoryMap[id];
-              const fileName = `${category}-${id}.json`;
-              if (value) {
-                ops.push(writeSingle(fileName, value));
-              } else {
-                const dbKey = toDbKey(fileName);
-                ops.push(
-                  prisma.$executeRaw`DELETE FROM _sys_kv_store WHERE key = ${dbKey}`
-                );
+              for (const id of Object.keys(categoryMap)) {
+                const value = categoryMap[id];
+                const dbKey = toDbKey(`${category}-${id}.json`);
+                if (value) {
+                  upserts.push({
+                    key: dbKey,
+                    value: JSON.stringify(value, BufferJSON.replacer),
+                  });
+                } else {
+                  deletes.push(dbKey);
+                }
               }
             }
-          }
 
-          await Promise.all(ops);
+            // Ejecutar secuencialmente usando 1 sola conexión para no saturar el pool en Render Free (0.1 vCPU)
+            for (const item of upserts) {
+              await prisma.$executeRaw`
+                INSERT INTO _sys_kv_store (key, value, updated_at)
+                VALUES (${item.key}, ${item.value}, NOW())
+                ON CONFLICT (key) DO UPDATE
+                  SET value = EXCLUDED.value,
+                      updated_at = NOW()
+              `;
+            }
+
+            if (deletes.length > 0) {
+              await prisma.$executeRaw`
+                DELETE FROM _sys_kv_store WHERE key = ANY(${deletes}::text[])
+              `;
+            }
+          } catch (err) {
+            console.error('[Baileys PG Auth] Error en keys.set:', err);
+          }
         },
       },
     },
     saveCreds: async () => {
-      await writeSingle('creds.json', creds);
+      try {
+        await writeSingle('creds.json', creds);
+      } catch (err) {
+        console.error('[Baileys PG Auth] Error en saveCreds:', err);
+      }
     },
   };
 }
