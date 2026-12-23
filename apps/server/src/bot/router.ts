@@ -12,7 +12,11 @@ import {
   normalizarTelefono,
   telefonoToJid,
 } from '../utils/phone.js';
-import { simulateReadingAndTyping } from './client.js';
+import {
+  isRecentBotSentEcho,
+  simulateReadingAndTyping,
+} from './client.js';
+import { recordChatMessage } from './context/chat-context.js';
 import {
   getActiveGroupJid,
   setActiveGroupJid,
@@ -30,21 +34,15 @@ import {
   crearPartidoDesdeAnuncioWhatsApp,
   parsearAnuncioPartido,
 } from './handlers/anuncio-partido.handler.js';
+import { handleMensajeNaturalGrupo } from './handlers/grupo-inteligente.handler.js';
 import { handleConversacionPrivadaInteligente } from './handlers/conversacion-privada.handler.js';
 import { obtenerPartidoActivoDetalle } from '../modules/partidos/partidos.service.js';
 import { formatearMensajePartido } from './templates/messages.js';
 
 const PARTIDO_ALIASES = new Set(['!partido', '!lista', '!turno', '!cancha']);
-const VOY_ALIASES = new Set(['!voy', '!juego', '!anotame']);
+const VOY_ALIASES = new Set(['!voy', '!juego', '!anotame', '!estoy']);
 const BAJA_ALIASES = new Set(['!baja', '!mebajo', '!novoy']);
 const AYUDA_ALIASES = new Set(['!ayuda', '!comandos', '!menu', '!info', '!como']);
-
-// En grupos: frases cortas exactas sin ! para anotarse, bajarse o pedir lista
-const VOY_GRUPO_NATURAL_REGEX =
-  /^(?:voy(?:\s+[a-záéíóúñA-ZÁÉÍÓÚÑ\s]{2,35})?|me\s+anoto|anotame|juego)$/i;
-const BAJA_GRUPO_NATURAL_REGEX = /^(?:me\s+bajo|no\s+puedo\s+ir)$/i;
-const LISTA_GRUPO_NATURAL_REGEX =
-  /^(?:lista|hay\s+partido\??|cuando\s+(?:jugamos|se\s+juega)\??|donde\s+(?:jugamos|se\s+juega)\??)$/i;
 
 function extraerTextoMensaje(msg: WAMessage): string {
   const content = extractMessageContent(msg.message);
@@ -58,6 +56,32 @@ function extraerTextoMensaje(msg: WAMessage): string {
     content.documentWithCaptionMessage?.message?.documentMessage?.caption ||
     ''
   ).trim();
+}
+
+function extraerTextoCitado(msg: WAMessage): string | null {
+  const content = extractMessageContent(msg.message);
+  const quoted = content?.extendedTextMessage?.contextInfo?.quotedMessage;
+  if (!quoted) return null;
+  const qText =
+    quoted.conversation ||
+    quoted.extendedTextMessage?.text ||
+    quoted.imageMessage?.caption ||
+    quoted.documentMessage?.caption ||
+    '';
+  return qText.trim() ? qText.trim().slice(0, 160) : null;
+}
+
+function esMensajeAutomatizadoDelBot(texto: string): boolean {
+  return (
+    texto.startsWith('⚽ *MI POTRERO —') ||
+    texto.startsWith('⚽ *¡Sumado') ||
+    texto.startsWith('⚽ Sumado ') ||
+    texto.startsWith('📋 *Lista actualizada:*') ||
+    texto.startsWith('✅ *¡Partido armado!*') ||
+    texto.startsWith('⚠️ *¡Ojo que se había pisado la lista!*') ||
+    texto.startsWith('🔄 *Baja registrada:*') ||
+    texto.startsWith('🙌 *¡Hola ')
+  );
 }
 
 function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
@@ -135,6 +159,20 @@ export async function dispatchIncomingMessage(params: {
   }
 
   const texto = extraerTextoMensaje(msg);
+  const textoCitado = extraerTextoCitado(msg);
+  const textoParaContexto = textoCitado
+    ? `${texto} (respondiendo a: "${textoCitado}")`
+    : texto;
+
+  // Evitar cualquier bucle si Baileys re-emite un mensaje enviado por Fulbi
+  if (
+    texto &&
+    (isRecentBotSentEcho(identidad.remoteJid, texto) ||
+      (msg.key.fromMe && esMensajeAutomatizadoDelBot(texto)))
+  ) {
+    return;
+  }
+
   const isSelfChat =
     Boolean(ownPhone) && normalizarTelefono(identidad.remoteJid) === ownPhone;
 
@@ -146,6 +184,32 @@ export async function dispatchIncomingMessage(params: {
         identidad.telefono === normalizarTelefono(env.ADMIN_NOTIFY_PHONE)
     );
 
+  // Registrar el grupo activo y guardar el mensaje en la memoria de contexto
+  if (identidad.isGroup) {
+    await setActiveGroupJid(identidad.remoteJid);
+    if (texto) {
+      await recordChatMessage(identidad.remoteJid, {
+        senderName:
+          msg.pushName?.trim() ||
+          identidad.telefono ||
+          (msg.key.fromMe ? 'Mi Potrero' : 'Jugador'),
+        telefono: identidad.telefono,
+        isFromBot: false,
+        text: textoParaContexto,
+      });
+    }
+  } else if (texto) {
+    const dmKey = identidad.telefono || identidad.whatsappLid || identidad.remoteJid;
+    if (!msg.key.fromMe || isSelfChat) {
+      await recordChatMessage(dmKey, {
+        senderName: msg.pushName?.trim() || identidad.telefono || 'Jugador',
+        telefono: identidad.telefono,
+        isFromBot: false,
+        text: textoParaContexto,
+      });
+    }
+  }
+
   // 0A. Creación automática de partido cuando Mi Potrero anuncia un turno en el grupo
   const esComandoCrear = /^!crear\s+/i.test(texto);
   if (
@@ -156,10 +220,6 @@ export async function dispatchIncomingMessage(params: {
     const anuncio = parsearAnuncioPartido(texto, esComandoCrear);
     if (anuncio) {
       try {
-        if (identidad.isGroup) {
-          await setActiveGroupJid(identidad.remoteJid);
-        }
-
         const respuestaPartidoCreado =
           await crearPartidoDesdeAnuncioWhatsApp(anuncio);
 
@@ -204,10 +264,7 @@ export async function dispatchIncomingMessage(params: {
         pushName: msg.pushName ?? null,
         sendTrackedMessage,
       });
-      if (fueLista) {
-        await setActiveGroupJid(identidad.remoteJid);
-        return;
-      }
+      if (fueLista) return;
     } catch (err) {
       if (err instanceof DomainError) {
         await sendTrackedMessage(identidad.remoteJid, `⚠️ ${err.message}`, msg);
@@ -218,30 +275,14 @@ export async function dispatchIncomingMessage(params: {
     }
   }
 
-  // En grupos permitimos frases naturales cortas ("voy", "me anoto", "lista");
-  // En privado, todo texto sin "!" va al motor conversacional inteligente para que se sienta natural y fluido.
-  let textoComando = texto;
-  if (identidad.isGroup && !texto.startsWith('!')) {
-    if (VOY_GRUPO_NATURAL_REGEX.test(texto)) {
-      const voyArgMatch = texto.match(/^voy\s+(.+)$/i);
-      textoComando = voyArgMatch?.[1] ? `!voy ${voyArgMatch[1].trim()}` : '!voy';
-    } else if (BAJA_GRUPO_NATURAL_REGEX.test(texto)) {
-      textoComando = '!baja';
-    } else if (LISTA_GRUPO_NATURAL_REGEX.test(texto)) {
-      textoComando = '!partido';
-    }
-  }
-
-  // 1. Comandos explícitos con ! (o frases naturales de grupo)
-  if (textoComando.startsWith('!')) {
-    const [rawCmd = '', ...rest] = textoComando.split(/\s+/);
+  // 1. Comandos explícitos con prefijo ! (!partido, !voy, !estoy, !baja, !ayuda)
+  if (texto.startsWith('!')) {
+    const [rawCmd = '', ...rest] = texto.split(/\s+/);
     const cmd = rawCmd.toLowerCase();
     const argText = rest.join(' ').trim();
 
-    if (identidad.isGroup) {
-      await setActiveGroupJid(identidad.remoteJid);
-    } else {
-      await simulateReadingAndTyping(sock, msg, 500);
+    if (!identidad.isGroup) {
+      await simulateReadingAndTyping(sock, msg, 450);
     }
 
     try {
@@ -270,7 +311,7 @@ export async function dispatchIncomingMessage(params: {
         respuesta = handleAyudaCommand();
       } else {
         respuesta =
-          '🤔 No reconocí ese comando.\nPodés escribir *voy* (o anotarte en la lista), *!partido*, *!baja* o *!ayuda*.';
+          '🤔 No reconocí ese comando.\nPodés escribir *estoy* / *voy*, *!partido*, *!baja* o *!ayuda*.';
       }
 
       if (respuesta) {
@@ -279,7 +320,6 @@ export async function dispatchIncomingMessage(params: {
           await sendTrackedMessage(identidad.remoteJid, env.ALIAS_PAGO);
         }
 
-        // Si ejecutó !voy o !baja por privado, reflejar la lista actualizada también en el grupo activo
         if (!identidad.isGroup && (VOY_ALIASES.has(cmd) || BAJA_ALIASES.has(cmd))) {
           const activeGroup = env.GRUPO_PERMITIDO_JID || (await getActiveGroupJid());
           const partidoActual = await obtenerPartidoActivoDetalle();
@@ -307,14 +347,38 @@ export async function dispatchIncomingMessage(params: {
     return;
   }
 
-  // 2. Captura de imágenes o PDF en chat privado para comprobantes de seña
+  // 2. Mensajes naturales en el GRUPO ("estoy", "voy", "+1", "me bajo", preguntas sobre el partido y contexto IA)
+  if (identidad.isGroup && texto.length > 0) {
+    try {
+      await handleMensajeNaturalGrupo({
+        sock,
+        msg,
+        texto,
+        remoteJid: identidad.remoteJid,
+        telefono: identidad.telefono,
+        whatsappLid: identidad.whatsappLid,
+        privateReplyJid: identidad.privateReplyJid,
+        pushName: msg.pushName ?? null,
+        sendTrackedMessage,
+      });
+    } catch (err) {
+      if (err instanceof DomainError) {
+        await sendTrackedMessage(identidad.remoteJid, `⚠️ ${err.message}`, msg);
+        return;
+      }
+      logger.error({ err }, 'Error procesando mensaje natural en grupo');
+    }
+    return;
+  }
+
+  // 3. Captura de imágenes o PDF en chat privado para comprobantes de seña
   if (!identidad.isGroup && extraerAdjuntoComprobante(msg)) {
     if (msg.key.fromMe && !isSelfChat) {
       return;
     }
 
     try {
-      await simulateReadingAndTyping(sock, msg, 600);
+      await simulateReadingAndTyping(sock, msg, 550);
       const respuesta = await handleComprobantePrivado({
         sock,
         msg,
@@ -337,14 +401,14 @@ export async function dispatchIncomingMessage(params: {
     return;
   }
 
-  // 3. Motor conversacional inteligente en chat privado (lee la intención real, simula "escribiendo..." y responde según la DB)
+  // 4. Motor conversacional inteligente en chat privado (Fulbi IA con memoria del grupo + DM)
   if (!identidad.isGroup && texto.length > 0) {
     if (msg.key.fromMe && !isSelfChat) {
       return;
     }
 
     try {
-      await simulateReadingAndTyping(sock, msg, 750);
+      await simulateReadingAndTyping(sock, msg, 650);
 
       const userKey =
         identidad.telefono || identidad.whatsappLid || identidad.remoteJid;

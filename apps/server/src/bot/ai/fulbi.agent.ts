@@ -18,6 +18,7 @@ import {
   getActiveGroupJid,
   getEffectiveGeminiApiKey,
 } from '../postgres-auth-state.js';
+import { formatarContextoChat } from '../context/chat-context.js';
 import { formatearMensajePartido } from '../templates/messages.js';
 import type { RespuestaConversacionalPrivada } from '../handlers/conversacion-privada.handler.js';
 
@@ -168,6 +169,11 @@ export async function responderConFulbiGemini(params: {
 
   const targetGroupJid = env.GRUPO_PERMITIDO_JID || storedGroupJid;
 
+  const [contextoGrupo, contextoPrivado] = await Promise.all([
+    formatarContextoChat(targetGroupJid, 12),
+    formatarContextoChat(params.userKey, 8),
+  ]);
+
   const inscripcion =
     jugador && partido
       ? partido.inscripciones.find((i) => i.jugador_id === jugador.id)
@@ -243,7 +249,13 @@ REGLAS OPERATIVAS DE MI POTRERO:
 ${contextoPartido}
 
 [ESTADO EN VIVO DEL JUGADOR QUE TE ESCRIBE]
-${contextoJugador}`;
+${contextoJugador}
+
+[ÚLTIMOS MENSAJES DEL GRUPO DE MI POTRERO]
+${contextoGrupo}
+
+[ÚLTIMOS MENSAJES DE ESTE CHAT PRIVADO]
+${contextoPrivado}`;
 
   const client = new GoogleGenAI({ apiKey });
 
@@ -430,12 +442,45 @@ ${contextoJugador}`;
     steps?: FulbiInteractionStep[];
   }
 
+  async function callInteractionWithTimeout(
+    payload: Omit<
+      Parameters<typeof client.interactions.create>[0],
+      'model'
+    > & {
+      generation_config?: {
+        temperature?: number;
+        max_output_tokens?: number;
+      };
+    }
+  ): Promise<FulbiInteraction> {
+    const modelsToTry = Array.from(
+      new Set([env.GEMINI_MODEL, 'gemini-3.5-flash-lite'])
+    );
+    let lastErr: unknown;
+
+    for (const model of modelsToTry) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 10000);
+      try {
+        return (await client.interactions.create(
+          { ...payload, model } as Parameters<typeof client.interactions.create>[0],
+          { signal: ac.signal }
+        )) as unknown as FulbiInteraction;
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[Fulbi IA] Falló modelo ${model}, probando fallback si existe:`, err);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw lastErr;
+  }
+
   const prevId = getPreviousInteractionId(params.userKey);
   let interaction: FulbiInteraction;
 
   try {
-    interaction = (await client.interactions.create({
-      model: env.GEMINI_MODEL,
+    interaction = await callInteractionWithTimeout({
       system_instruction: systemInstruction,
       input: params.texto,
       tools: FULBI_TOOLS,
@@ -444,13 +489,12 @@ ${contextoJugador}`;
         max_output_tokens: 700,
       },
       ...(prevId ? { previous_interaction_id: prevId } : {}),
-    })) as unknown as FulbiInteraction;
+    });
   } catch (firstErr) {
     // Si previous_interaction_id expiró (tier gratuito retiene 24h), reintentar limpio sin historial previo
     if (prevId) {
       lastInteractionByUser.delete(params.userKey);
-      interaction = (await client.interactions.create({
-        model: env.GEMINI_MODEL,
+      interaction = await callInteractionWithTimeout({
         system_instruction: systemInstruction,
         input: params.texto,
         tools: FULBI_TOOLS,
@@ -458,7 +502,7 @@ ${contextoJugador}`;
           temperature: 0.4,
           max_output_tokens: 700,
         },
-      })) as unknown as FulbiInteraction;
+      });
     } else {
       throw firstErr;
     }
@@ -485,8 +529,7 @@ ${contextoJugador}`;
       });
     }
 
-    interaction = (await client.interactions.create({
-      model: env.GEMINI_MODEL,
+    interaction = await callInteractionWithTimeout({
       system_instruction: systemInstruction,
       input: functionResults,
       tools: FULBI_TOOLS,
@@ -495,7 +538,7 @@ ${contextoJugador}`;
         max_output_tokens: 700,
       },
       previous_interaction_id: interaction.id,
-    })) as unknown as FulbiInteraction;
+    });
   }
 
   saveInteractionId(params.userKey, interaction.id);

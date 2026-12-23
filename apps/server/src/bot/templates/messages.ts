@@ -69,7 +69,11 @@ export function formatearMensajePartido(partido: PartidoDetalleDTO): string {
     '',
     ...lineasLista,
     '',
-    '_Copiá la lista, anotate en un número libre y enviala (o escribí *voy*)._',
+    '━━━━━━━━━━━━━━━━━━',
+    '💡 *¿Cómo jugar?*',
+    '• Escribí *estoy* o *voy* (o copiá la lista con tu nombre).',
+    `• Escribí *!baja* o *me bajo* si necesitás liberar tu cupo.`,
+    '• Escribí *!ayuda* si es tu primera vez.',
   ].join('\n');
 }
 

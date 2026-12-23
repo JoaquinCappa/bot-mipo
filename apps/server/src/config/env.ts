@@ -27,7 +27,7 @@ export const env = {
 
   BOT_NAME: process.env.BOT_NAME || 'Fulbi',
   GEMINI_API_KEY: (process.env.GEMINI_API_KEY || '').trim() || null,
-  GEMINI_MODEL: (process.env.GEMINI_MODEL || '').trim() || 'gemini-3.8-flash',
+  GEMINI_MODEL: (process.env.GEMINI_MODEL || '').trim() || 'gemini-3.5-flash-lite',
 
   WHATSAPP_ENABLED: process.env.WHATSAPP_ENABLED !== 'false',
   GRUPO_PERMITIDO_JID: (process.env.GRUPO_PERMITIDO_JID || '').trim() || null,
