@@ -22,6 +22,7 @@ const logger = pino({ level: 'warn' });
 
 let activeSocket: WASocket | null = null;
 let reconnectTimer: NodeJS.Timeout | null = null;
+let isShuttingDown = false;
 const sentMessageIds = new Set<string>();
 
 const botState: {
@@ -49,6 +50,26 @@ export function getBotStatus(): BotStatusDTO {
   };
 }
 
+export async function simulateReadingAndTyping(
+  sock: WASocket,
+  msg: WAMessage,
+  delayMs = 650
+): Promise<void> {
+  const jid = msg.key.remoteJid;
+  if (!jid || jid.endsWith('@g.us')) return;
+
+  try {
+    if (!msg.key.fromMe) {
+      await sock.readMessages([msg.key]);
+    }
+    await sock.sendPresenceUpdate('composing', jid);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    await sock.sendPresenceUpdate('paused', jid);
+  } catch {
+    // Ignorar si el cliente no soporta estados de presencia
+  }
+}
+
 async function sendTrackedMessage(
   jid: string,
   text: string,
@@ -73,10 +94,25 @@ async function sendTrackedMessage(
   }
 }
 
+// Liberar limpiamente el socket al recibir SIGTERM en despliegues de Render para no competir con la nueva instancia
+process.on('SIGTERM', () => {
+  isShuttingDown = true;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  try {
+    activeSocket?.end(undefined);
+  } catch {
+    // Ignorar al cerrar
+  }
+});
+
 export async function startWhatsAppBot(): Promise<void> {
-  if (!env.WHATSAPP_ENABLED) {
-    console.log('ℹ️ [Baileys] Bot de WhatsApp deshabilitado por configuración (WHATSAPP_ENABLED=false).');
-    botState.state = 'disabled';
+  if (!env.WHATSAPP_ENABLED || isShuttingDown) {
+    if (!env.WHATSAPP_ENABLED) {
+      console.log(
+        'ℹ️ [Baileys] Bot de WhatsApp deshabilitado por configuración (WHATSAPP_ENABLED=false).'
+      );
+      botState.state = 'disabled';
+    }
     return;
   }
 
@@ -89,7 +125,7 @@ export async function startWhatsAppBot(): Promise<void> {
     const latest = await fetchLatestBaileysVersion();
     version = latest.version;
   } catch {
-    // Fallback a versión incluida en Baileys si no hay acceso a web.whatsapp.com
+    // Fallback a versión incluida en Baileys
   }
 
   const sock = makeWASocket({
@@ -104,7 +140,6 @@ export async function startWhatsAppBot(): Promise<void> {
 
   activeSocket = sock;
 
-  // Conectar puente de notificaciones para aprobaciones/rechazos desde la API Express
   registerWhatsAppSender(async (jid: string, text: string) => {
     if (!activeSocket || botState.state !== 'connected') {
       return false;
@@ -118,10 +153,12 @@ export async function startWhatsAppBot(): Promise<void> {
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
-    if (qr) {
+    if (qr && !isShuttingDown) {
       botState.state = 'qr_ready';
       botState.qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 280 });
-      console.log('\n📱 [Mi Potrero Bot] Escaneá este QR con WhatsApp (Dispositivos vinculados):');
+      console.log(
+        '\n📱 [Mi Potrero Bot] Escaneá este QR con WhatsApp (Dispositivos vinculados):'
+      );
       qrcodeTerminal.generate(qr, { small: true });
     }
 
@@ -138,11 +175,15 @@ export async function startWhatsAppBot(): Promise<void> {
     }
 
     if (connection === 'close') {
+      if (isShuttingDown) return;
+
       const statusCode = (
         lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
       )?.output?.statusCode;
 
       const loggedOut = statusCode === DisconnectReason.loggedOut;
+      const replaced = statusCode === DisconnectReason.connectionReplaced;
+
       botState.state = 'disconnected';
       botState.qrDataUrl = null;
       botState.phoneNumber = null;
@@ -155,20 +196,23 @@ export async function startWhatsAppBot(): Promise<void> {
         await clearPostgresAuthState();
       }
 
+      // Si otra instancia nueva tomó la sesión durante un deploy, esperar más tiempo antes de reintentar
+      const retryDelayMs = replaced ? 20000 : 4000;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {
-        void startWhatsAppBot();
-      }, 4000);
+        if (!isShuttingDown) {
+          void startWhatsAppBot();
+        }
+      }, retryDelayMs);
     }
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (type !== 'notify' || isShuttingDown) return;
 
     for (const msg of messages) {
       if (!msg.message || !msg.key?.id) continue;
 
-      // Ignorar mensajes emitidos por el propio bot para evitar bucles
       if (sentMessageIds.has(msg.key.id)) {
         continue;
       }

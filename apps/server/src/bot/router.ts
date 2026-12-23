@@ -12,13 +12,15 @@ import {
   normalizarTelefono,
   telefonoToJid,
 } from '../utils/phone.js';
+import { simulateReadingAndTyping } from './client.js';
+import {
+  getActiveGroupJid,
+  setActiveGroupJid,
+} from './postgres-auth-state.js';
 import { handlePartidoCommand } from './commands/partido.command.js';
 import { handleVoyCommand } from './commands/voy.command.js';
 import { handleBajaCommand } from './commands/baja.command.js';
-import {
-  handleAyudaCommand,
-  handleConversacionPrivadaDidactica,
-} from './commands/ayuda.command.js';
+import { handleAyudaCommand } from './commands/ayuda.command.js';
 import {
   extraerAdjuntoComprobante,
   handleComprobantePrivado,
@@ -28,17 +30,20 @@ import {
   crearPartidoDesdeAnuncioWhatsApp,
   parsearAnuncioPartido,
 } from './handlers/anuncio-partido.handler.js';
+import { handleConversacionPrivadaInteligente } from './handlers/conversacion-privada.handler.js';
+import { obtenerPartidoActivoDetalle } from '../modules/partidos/partidos.service.js';
+import { formatearMensajePartido } from './templates/messages.js';
 
 const PARTIDO_ALIASES = new Set(['!partido', '!lista', '!turno', '!cancha']);
 const VOY_ALIASES = new Set(['!voy', '!juego', '!anotame']);
 const BAJA_ALIASES = new Set(['!baja', '!mebajo', '!novoy']);
 const AYUDA_ALIASES = new Set(['!ayuda', '!comandos', '!menu', '!info', '!como']);
 
-// Frases naturales sin signo ! que escriben los jugadores para anotarse, bajarse o consultar
-const VOY_NATURAL_REGEX =
+// En grupos: frases cortas exactas sin ! para anotarse, bajarse o pedir lista
+const VOY_GRUPO_NATURAL_REGEX =
   /^(?:voy(?:\s+[a-záéíóúñA-ZÁÉÍÓÚÑ\s]{2,35})?|me\s+anoto|anotame|juego)$/i;
-const BAJA_NATURAL_REGEX = /^(?:me\s+bajo|no\s+puedo\s+ir)$/i;
-const LISTA_NATURAL_REGEX =
+const BAJA_GRUPO_NATURAL_REGEX = /^(?:me\s+bajo|no\s+puedo\s+ir)$/i;
+const LISTA_GRUPO_NATURAL_REGEX =
   /^(?:lista|hay\s+partido\??|cuando\s+(?:jugamos|se\s+juega)\??|donde\s+(?:jugamos|se\s+juega)\??)$/i;
 
 function extraerTextoMensaje(msg: WAMessage): string {
@@ -71,7 +76,6 @@ function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
   const isGroup = remoteJid.endsWith('@g.us');
   const keyExtra = msg.key as Record<string, unknown>;
 
-  // Cuando el propio número de Mi Potrero escribe en un grupo (fromMe = true), participant puede venir vacío
   const rawSender = isGroup
     ? msg.key.participant || (msg.key.fromMe && ownPhone ? telefonoToJid(ownPhone) : '')
     : msg.key.fromMe && ownPhone
@@ -142,8 +146,7 @@ export async function dispatchIncomingMessage(params: {
         identidad.telefono === normalizarTelefono(env.ADMIN_NOTIFY_PHONE)
     );
 
-  // 0A. Creación automática de partido cuando el número de Mi Potrero anuncia un turno en el grupo
-  // Ej: "sábado 19 horas en cancha Mendoza Fútbol a 6000 pesos" (o "!crear ..." en cualquier chat)
+  // 0A. Creación automática de partido cuando Mi Potrero anuncia un turno en el grupo
   const esComandoCrear = /^!crear\s+/i.test(texto);
   if (
     esDeMiPotrero &&
@@ -153,10 +156,13 @@ export async function dispatchIncomingMessage(params: {
     const anuncio = parsearAnuncioPartido(texto, esComandoCrear);
     if (anuncio) {
       try {
+        if (identidad.isGroup) {
+          await setActiveGroupJid(identidad.remoteJid);
+        }
+
         const respuestaPartidoCreado =
           await crearPartidoDesdeAnuncioWhatsApp(anuncio);
 
-        // Si en el mismo mensaje además pegó nombres iniciales (1. Joaco...), procesarlos también
         if (texto.includes('\n')) {
           const cargoIniciales = await handleListaPegadaEnGrupo({
             sock,
@@ -184,7 +190,7 @@ export async function dispatchIncomingMessage(params: {
     }
   }
 
-  // 0B. Detección automática de LISTA NUMERADA copiada y pegada en el grupo (1. ..., 2. ..., 3. ...)
+  // 0B. Detección automática de LISTA NUMERADA copiada y pegada en el grupo
   if (identidad.isGroup && texto.includes('\n')) {
     try {
       const fueLista = await handleListaPegadaEnGrupo({
@@ -198,7 +204,10 @@ export async function dispatchIncomingMessage(params: {
         pushName: msg.pushName ?? null,
         sendTrackedMessage,
       });
-      if (fueLista) return;
+      if (fueLista) {
+        await setActiveGroupJid(identidad.remoteJid);
+        return;
+      }
     } catch (err) {
       if (err instanceof DomainError) {
         await sendTrackedMessage(identidad.remoteJid, `⚠️ ${err.message}`, msg);
@@ -209,24 +218,31 @@ export async function dispatchIncomingMessage(params: {
     }
   }
 
-  // Normalizar frases naturales sin ! ("voy", "voy Mati", "me anoto", "anotame", "juego", "me bajo", "lista")
+  // En grupos permitimos frases naturales cortas ("voy", "me anoto", "lista");
+  // En privado, todo texto sin "!" va al motor conversacional inteligente para que se sienta natural y fluido.
   let textoComando = texto;
-  if (!texto.startsWith('!')) {
-    if (VOY_NATURAL_REGEX.test(texto)) {
+  if (identidad.isGroup && !texto.startsWith('!')) {
+    if (VOY_GRUPO_NATURAL_REGEX.test(texto)) {
       const voyArgMatch = texto.match(/^voy\s+(.+)$/i);
       textoComando = voyArgMatch?.[1] ? `!voy ${voyArgMatch[1].trim()}` : '!voy';
-    } else if (BAJA_NATURAL_REGEX.test(texto)) {
+    } else if (BAJA_GRUPO_NATURAL_REGEX.test(texto)) {
       textoComando = '!baja';
-    } else if (LISTA_NATURAL_REGEX.test(texto)) {
+    } else if (LISTA_GRUPO_NATURAL_REGEX.test(texto)) {
       textoComando = '!partido';
     }
   }
 
-  // 1. Comandos (!partido, !voy, !baja, !ayuda o equivalentes naturales)
+  // 1. Comandos explícitos con ! (o frases naturales de grupo)
   if (textoComando.startsWith('!')) {
     const [rawCmd = '', ...rest] = textoComando.split(/\s+/);
     const cmd = rawCmd.toLowerCase();
     const argText = rest.join(' ').trim();
+
+    if (identidad.isGroup) {
+      await setActiveGroupJid(identidad.remoteJid);
+    } else {
+      await simulateReadingAndTyping(sock, msg, 500);
+    }
 
     try {
       let respuesta = '';
@@ -262,6 +278,18 @@ export async function dispatchIncomingMessage(params: {
         if (!identidad.isGroup && VOY_ALIASES.has(cmd)) {
           await sendTrackedMessage(identidad.remoteJid, env.ALIAS_PAGO);
         }
+
+        // Si ejecutó !voy o !baja por privado, reflejar la lista actualizada también en el grupo activo
+        if (!identidad.isGroup && (VOY_ALIASES.has(cmd) || BAJA_ALIASES.has(cmd))) {
+          const activeGroup = env.GRUPO_PERMITIDO_JID || (await getActiveGroupJid());
+          const partidoActual = await obtenerPartidoActivoDetalle();
+          if (activeGroup && partidoActual) {
+            await sendTrackedMessage(
+              activeGroup,
+              `📋 *Lista actualizada:*\n\n${formatearMensajePartido(partidoActual)}`
+            ).catch(() => {});
+          }
+        }
       }
     } catch (err) {
       if (err instanceof DomainError) {
@@ -286,6 +314,7 @@ export async function dispatchIncomingMessage(params: {
     }
 
     try {
+      await simulateReadingAndTyping(sock, msg, 600);
       const respuesta = await handleComprobantePrivado({
         sock,
         msg,
@@ -308,20 +337,46 @@ export async function dispatchIncomingMessage(params: {
     return;
   }
 
-  // 3. Guía conversacional en chat privado: cuando alguien pregunta por privado salta el partido activo
+  // 3. Motor conversacional inteligente en chat privado (lee la intención real, simula "escribiendo..." y responde según la DB)
   if (!identidad.isGroup && texto.length > 0) {
     if (msg.key.fromMe && !isSelfChat) {
       return;
     }
 
     try {
-      const respuesta = await handleConversacionPrivadaDidactica({
+      await simulateReadingAndTyping(sock, msg, 750);
+
+      const userKey =
+        identidad.telefono || identidad.whatsappLid || identidad.remoteJid;
+
+      const resultado = await handleConversacionPrivadaInteligente({
+        texto,
         telefono: identidad.telefono,
         whatsappLid: identidad.whatsappLid,
         pushName: msg.pushName ?? null,
+        userKey,
       });
-      await sendTrackedMessage(identidad.remoteJid, respuesta, msg);
+
+      for (let i = 0; i < resultado.mensajesPrivados.length; i++) {
+        const textoRespuesta = resultado.mensajesPrivados[i]!;
+        await sendTrackedMessage(
+          identidad.remoteJid,
+          textoRespuesta,
+          i === 0 ? msg : undefined
+        );
+      }
+
+      if (resultado.mensajeParaGrupo) {
+        await sendTrackedMessage(
+          resultado.mensajeParaGrupo.grupoJid,
+          resultado.mensajeParaGrupo.texto
+        ).catch(() => {});
+      }
     } catch (err) {
+      if (err instanceof DomainError) {
+        await sendTrackedMessage(identidad.remoteJid, `⚠️ ${err.message}`, msg);
+        return;
+      }
       logger.error({ err }, 'Error en asistente conversacional privado');
     }
   }

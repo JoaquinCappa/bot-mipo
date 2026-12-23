@@ -59,6 +59,36 @@ export async function clearPostgresAuthState(): Promise<void> {
   );
 }
 
+const ACTIVE_GROUP_KEY = 'sys:active_group_jid';
+
+export async function setActiveGroupJid(groupJid: string): Promise<void> {
+  if (!groupJid.endsWith('@g.us')) return;
+  try {
+    await ensureAuthKvTable();
+    await prisma.$executeRaw`
+      INSERT INTO _sys_kv_store (key, value, updated_at)
+      VALUES (${ACTIVE_GROUP_KEY}, ${groupJid}, NOW())
+      ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value,
+            updated_at = NOW()
+    `;
+  } catch (err) {
+    console.error('[SysKV] Error guardando active_group_jid:', err);
+  }
+}
+
+export async function getActiveGroupJid(): Promise<string | null> {
+  try {
+    await ensureAuthKvTable();
+    const rows = await prisma.$queryRaw<Array<{ value: string }>>`
+      SELECT value FROM _sys_kv_store WHERE key = ${ACTIVE_GROUP_KEY} LIMIT 1
+    `;
+    return rows[0]?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function importLocalAuthFolderIfPresent(localFolder: string): Promise<void> {
   try {
     const files = await fs.readdir(localFolder);
