@@ -6,6 +6,7 @@ out/
 .env.local
 .env.*.local
 .env.cloud
+DATOS-PARA-RENDER.txt
 .vercel/
 *.log
 .baileys_auth/
