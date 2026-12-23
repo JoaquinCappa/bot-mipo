@@ -16,7 +16,10 @@ import {
   isRecentBotSentEcho,
   simulateReadingAndTyping,
 } from './client.js';
-import { recordChatMessage } from './context/chat-context.js';
+import {
+  incrementSenaNotifiedCount,
+  recordChatMessage,
+} from './context/chat-context.js';
 import {
   getActiveGroupJid,
   setActiveGroupJid,
@@ -195,18 +198,32 @@ export async function dispatchIncomingMessage(params: {
           (msg.key.fromMe ? 'Mi Potrero' : 'Jugador'),
         telefono: identidad.telefono,
         isFromBot: false,
+        isFromAdmin: Boolean(msg.key.fromMe),
         text: textoParaContexto,
       });
     }
   } else if (texto) {
     const dmKey = identidad.telefono || identidad.whatsappLid || identidad.remoteJid;
-    if (!msg.key.fromMe || isSelfChat) {
-      await recordChatMessage(dmKey, {
-        senderName: msg.pushName?.trim() || identidad.telefono || 'Jugador',
-        telefono: identidad.telefono,
-        isFromBot: false,
-        text: textoParaContexto,
-      });
+    const enviadoPorAdminEnPrivado = Boolean(msg.key.fromMe) && !isSelfChat;
+    await recordChatMessage(dmKey, {
+      senderName: enviadoPorAdminEnPrivado
+        ? 'Mi Potrero (Admin humano)'
+        : msg.pushName?.trim() || identidad.telefono || 'Jugador',
+      telefono: identidad.telefono,
+      isFromBot: false,
+      isFromAdmin: enviadoPorAdminEnPrivado,
+      text: textoParaContexto,
+    });
+
+    // Si el admin ya le mandó manualmente el alias o pidió seña por privado, marcarlo como ya notificado para que Fulbi no lo mande de vuelta
+    if (
+      enviadoPorAdminEnPrivado &&
+      /\b(?:mi\.potrero|alias|se[ñn]a|transfer|comprobante)\b/i.test(texto)
+    ) {
+      const partidoActivo = await obtenerPartidoActivoDetalle().catch(() => null);
+      if (partidoActivo) {
+        await incrementSenaNotifiedCount(partidoActivo.id, dmKey, 1);
+      }
     }
   }
 
@@ -224,7 +241,7 @@ export async function dispatchIncomingMessage(params: {
           await crearPartidoDesdeAnuncioWhatsApp(anuncio);
 
         if (texto.includes('\n')) {
-          const cargoIniciales = await handleListaPegadaEnGrupo({
+          await handleListaPegadaEnGrupo({
             sock,
             msg,
             texto,
@@ -235,14 +252,22 @@ export async function dispatchIncomingMessage(params: {
             pushName: msg.pushName ?? null,
             sendTrackedMessage,
           });
-          if (cargoIniciales) return;
         }
 
-        await sendTrackedMessage(
-          identidad.remoteJid,
-          respuestaPartidoCreado,
-          msg
-        );
+        // Si el admin lo anunció con texto natural en el grupo, solo reaccionar ✅ sin reenviar el mensaje que ya mandó él
+        if (esComandoCrear) {
+          await sendTrackedMessage(
+            identidad.remoteJid,
+            respuestaPartidoCreado,
+            msg
+          );
+        } else {
+          await sock
+            .sendMessage(identidad.remoteJid, {
+              react: { text: '✅', key: msg.key },
+            })
+            .catch(() => {});
+        }
         return;
       } catch (err) {
         logger.error({ err }, 'Error creando partido desde anuncio en WhatsApp');

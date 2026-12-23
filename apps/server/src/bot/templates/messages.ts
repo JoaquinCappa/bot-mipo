@@ -81,28 +81,45 @@ export function formatearDmDatosPago(params: {
   nombreJugador: string;
   partido: PartidoDetalleDTO;
   posicion: number;
+  cantidadLugares?: number;
+  nombresAnotados?: string[];
 }): string {
   const fechaStr = formatearFechaHoraAR(new Date(params.partido.fecha_hora));
-  const precioTotalStr = formatearMonedaARS(params.partido.precio_jugador);
-  const senaStr = formatearMonedaARS(env.MONTO_SENA);
-  const restoCancha = Math.max(0, params.partido.precio_jugador - env.MONTO_SENA);
-  const restoStr = formatearMonedaARS(restoCancha);
+  const cantidad = Math.max(1, params.cantidadLugares ?? 1);
+  const precioUnitarioStr = formatearMonedaARS(params.partido.precio_jugador);
+  const senaUnitaria = env.MONTO_SENA;
+  const senaTotal = senaUnitaria * cantidad;
+  const senaUnitStr = formatearMonedaARS(senaUnitaria);
+  const senaTotalStr = formatearMonedaARS(senaTotal);
+  const restoUnitStr = formatearMonedaARS(
+    Math.max(0, params.partido.precio_jugador - senaUnitaria)
+  );
+
+  const encabezado =
+    cantidad === 1
+      ? `🙌 *¡Hola ${params.nombreJugador}!* Soy *${env.BOT_NAME}* de Mi Potrero. Te cargué en el partido (lugar *#${params.posicion}/${params.partido.cupos}*).`
+      : `🙌 *¡Hola ${params.nombreJugador}!* Soy *${env.BOT_NAME}* de Mi Potrero. Te cargué *${cantidad} lugares* en el partido${params.nombresAnotados?.length ? ` (*${params.nombresAnotados.join(', ')}*)` : ''}.`;
+
+  const lineaSena =
+    cantidad === 1
+      ? `1️⃣ *Transferí solo la seña de ${senaTotalStr}* al alias:`
+      : `1️⃣ *Transferí la seña de los ${cantidad} lugares: ${senaTotalStr}* (${cantidad} × ${senaUnitStr}) al alias:`;
 
   return [
-    `🙌 *¡Hola ${params.nombreJugador}!* Te cargué en la lista del partido (lugar *#${params.posicion}/${params.partido.cupos}*).`,
+    encabezado,
     '',
     `🏟️ *${params.partido.cancha}* (${params.partido.formato})`,
     `📅 *${fechaStr}*`,
     '',
-    `🔐 *Para confirmar tu lugar (2 pasos):*`,
-    `1️⃣ *Transferí solo la seña de ${senaStr}* al alias:`,
+    `🔐 *Para confirmar ${cantidad === 1 ? 'tu lugar' : 'los lugares'} (2 pasos):*`,
+    lineaSena,
     `   👉 *${env.ALIAS_PAGO}* (${env.TITULAR_CUENTA})`,
-    `   _(Total jugador: ${precioTotalStr} → señás ${senaStr} ahora y pagás ${restoStr} en cancha)._`,
+    `   _(Total por jugador: ${precioUnitarioStr} → señás ${senaUnitStr} c/u ahora y pagás ${restoUnitStr} c/u en la cancha)._`,
     '',
-    `2️⃣ *Enviame por este mismo chat la captura o PDF del comprobante.*`,
-    `   Te aviso por acá apenas quede aprobada ✅.`,
+    `2️⃣ *Mandame por este mismo chat la foto o PDF del comprobante.*`,
+    `   Te confirmo por acá apenas quede validada ✅.`,
     '',
-    `ℹ️ _Si necesitás bajarte, avisá con al menos ${env.HORAS_LIMITE_BAJA} hs de anticipación escribiendo *!baja*._`,
+    `ℹ️ _Si necesitás darte de baja, avisá con al menos ${env.HORAS_LIMITE_BAJA} hs de anticipación._`,
   ].join('\n');
 }
 

@@ -18,7 +18,11 @@ import {
   getActiveGroupJid,
   getEffectiveGeminiApiKey,
 } from '../postgres-auth-state.js';
-import { formatarContextoChat } from '../context/chat-context.js';
+import {
+  formatarContextoChat,
+  getSenaNotifiedCount,
+  incrementSenaNotifiedCount,
+} from '../context/chat-context.js';
 import { formatearMensajePartido } from '../templates/messages.js';
 import type { RespuestaConversacionalPrivada } from '../handlers/conversacion-privada.handler.js';
 
@@ -57,13 +61,23 @@ const FULBI_TOOLS = [
     type: 'function' as const,
     name: 'anotar_jugador',
     description:
-      'Inscribe al jugador actual en el partido activo en la base de datos y actualiza la lista en el grupo. Llamala cuando el jugador confirme que quiere jugar/anotarse y ya sepas su nombre o apodo.',
+      'Inscribe al jugador actual (y opcionalmente a acompañantes suyos si trae amigos, ej: "somos 4") en el partido activo. Llamala cuando confirme que quiere anotarse.',
     parameters: {
       type: 'object',
       properties: {
         nombre: {
           type: 'string',
-          description: 'Nombre o apodo del jugador con el que figurará en la lista.',
+          description: 'Nombre o apodo del jugador principal.',
+        },
+        cantidad_total: {
+          type: 'number',
+          description:
+            'Cantidad total de lugares que reserva incluyendo al jugador (default 1; si dice "somos 4", pasar 4).',
+        },
+        nombres_acompanantes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Nombres de sus acompañantes si los mencionó.',
         },
       },
       required: ['nombre'],
@@ -169,9 +183,10 @@ export async function responderConFulbiGemini(params: {
 
   const targetGroupJid = env.GRUPO_PERMITIDO_JID || storedGroupJid;
 
-  const [contextoGrupo, contextoPrivado] = await Promise.all([
-    formatarContextoChat(targetGroupJid, 12),
-    formatarContextoChat(params.userKey, 8),
+  const [contextoGrupo, contextoPrivado, yaNotificados] = await Promise.all([
+    formatarContextoChat(targetGroupJid, 35),
+    formatarContextoChat(params.userKey, 20),
+    partido ? getSenaNotifiedCount(partido.id, params.userKey) : Promise.resolve(0),
   ]);
 
   const inscripcion =
@@ -224,11 +239,13 @@ export async function responderConFulbiGemini(params: {
             ? `YA ANOTADO en el puesto #${partido!.inscripciones.findIndex((i) => i.id === inscripcion.id) + 1} con estado de pago "${inscripcion.estado_pago}"`
             : 'TODAVÍA NO ESTÁ ANOTADO EN ESTE PARTIDO'
         }`,
+        `- Ya se le pidió la seña/alias antes (por vos o por el admin): ${yaNotificados > 0 ? `SÍ (${yaNotificados} lugar/es ya notificados; NO repitas el mismo pedido salvo que sume nuevos lugares o te pida explícitamente el alias)` : 'NO'}`,
       ].join('\n')
     : [
         `- Registrado en CRM: No (es nuevo)`,
         `- Nombre visible en su perfil de WhatsApp (pushName): ${nombrePush || 'desconocido'}`,
         `- Estado en el partido actual: NO ANOTADO`,
+        `- Ya se le pidió la seña/alias antes: ${yaNotificados > 0 ? 'SÍ' : 'NO'}`,
       ].join('\n');
 
   const systemInstruction = `Sos *${env.BOT_NAME}*, el bot y asistente futbolero oficial por WhatsApp de *Mi Potrero* (fútbol amateur en Mendoza, Argentina).
@@ -237,11 +254,12 @@ PERSONALIDAD Y ESTILO:
 - Te llamás *${env.BOT_NAME}* ⚽. Si es el primer saludo o te preguntan quién sos, presentate con buena onda como ${env.BOT_NAME} de Mi Potrero.
 - Hablás en español argentino natural, cercano, ágil y copado (usando "vos"), como un organizador amigo de fútbol 5/7, sin ser pesado ni escribir testamentos largos.
 - Formato WhatsApp: usá *un solo asterisco* para negritas (nunca **doble**). Respuestas concisas y directas a lo que te preguntaron.
-- JAMÁS inventes datos: guiáte únicamente por el estado en vivo de la base de datos de acá abajo y por los resultados de tus herramientas.
+- LEÉ MUCHO EL CONTEXTO: Tenés abajo los últimos 35 mensajes del grupo y los últimos 20 de este chat privado (incluyendo lo que haya escrito "Mi Potrero (Admin humano)"). Si el admin humano ya le respondió o ya le mandó un mensaje recién en este chat, continuá con criterio sin repetir exactamente lo mismo que ya dijo el admin.
+- JAMÁS inventes datos: guiáte únicamente por el estado en vivo de la base de datos y los historiales de chat.
 
 REGLAS OPERATIVAS DE MI POTRERO:
-1. INSCRIPCIÓN: Si el jugador quiere anotarse y hay lugares libres, usá \`anotar_jugador\`. Si todavía no tenés ningún nombre válido (ni en CRM ni en pushName ni te lo dijo), preguntale primero con qué nombre o apodo lo anotás.
-2. SEÑA Y COMPROBANTES: Para confirmar el lugar solo se transfiere la seña de ${senaStr} al alias \`${env.ALIAS_PAGO}\` y el resto se abona en la cancha. Si te dice "ya transferí" en texto, pedile que te mande por este mismo chat la *imagen/captura o el PDF* del comprobante así el sistema lo carga automáticamente a revisión (vos no podés marcar pagos como aprobados sin que suba el archivo y lo aprueben en el panel). Cuando pases datos de pago o lo anotes, asegurate de que reciba el alias (con \`anotar_jugador\` o \`enviar_alias_copiable\`).
+1. INSCRIPCIÓN (1 O VARIOS): Si el jugador quiere anotarse (solo o con amigos, ej: "somos 4"), usá \`anotar_jugador\` pasando \`cantidad_total\` y los nombres si los dijo. Si todavía no tenés ningún nombre válido (ni en CRM ni en pushName ni te lo dijo), preguntale primero con qué nombre o apodo lo anotás.
+2. SEÑA Y COMPROBANTES: Para confirmar cada lugar se transfiere la seña de ${senaStr} c/u al alias \`${env.ALIAS_PAGO}\` y el resto se abona en la cancha. Si anota N lugares, calculá exacto: N × ${senaStr}. Si te dice "ya transferí" en texto, pedile que te mande por este mismo chat la *imagen/captura o el PDF* del comprobante así el sistema lo carga automáticamente a revisión. Si ya figura que se le pidió la seña antes y no está sumando lugares nuevos, no le repitas de nuevo todo el bloque del alias salvo que te lo pida.
 3. BAJAS: Las bajas con más de ${env.HORAS_LIMITE_BAJA} hs de anticipación no tienen penalidad; con menos de ${env.HORAS_LIMITE_BAJA} hs suman 1 baja tardía en su historial. Usá \`dar_de_baja_jugador\` cuando confirme que se baja.
 4. DERIVACIÓN A HUMANOS (\`derivar_a_humanos\`): Si te preguntan o piden CUALQUIER COSA que no puedas resolver con seguridad con tus herramientas o con los datos del partido (ej: devoluciones de plata, saldos a favor, si se suspende por lluvia/viento, descuentos, pagar sin seña, reclamos, objetos perdidos, torneos/alquileres privados, si está en \`lista_negra\`, o si pide hablar con los chicos/organizadores), LLAMÁ SIEMPRE a \`derivar_a_humanos\` y decile con calidez que vas a hablar con los chicos de Mi Potrero y ya le vamos a contestar por acá.
 
@@ -251,10 +269,10 @@ ${contextoPartido}
 [ESTADO EN VIVO DEL JUGADOR QUE TE ESCRIBE]
 ${contextoJugador}
 
-[ÚLTIMOS MENSAJES DEL GRUPO DE MI POTRERO]
+[ÚLTIMOS 35 MENSAJES DEL GRUPO DE MI POTRERO]
 ${contextoGrupo}
 
-[ÚLTIMOS MENSAJES DE ESTE CHAT PRIVADO]
+[ÚLTIMOS 20 MENSAJES DE ESTE CHAT PRIVADO]
 ${contextoPrivado}`;
 
   const client = new GoogleGenAI({ apiKey });
@@ -273,6 +291,15 @@ ${contextoPrivado}`;
           jugador?.nombre ||
           nombrePush ||
           'Jugador';
+        const cantidadTotal = Math.min(
+          14,
+          Math.max(1, Number(args.cantidad_total || 1))
+        );
+        const nombresAcomp = Array.isArray(args.nombres_acompanantes)
+          ? (args.nombres_acompanantes as unknown[])
+              .map((x) => (typeof x === 'string' ? x.trim() : ''))
+              .filter(Boolean)
+          : [];
 
         const res = await inscribirJugador({
           telefono: params.telefono,
@@ -281,20 +308,54 @@ ${contextoPrivado}`;
           nombreExplicit: true,
         });
 
-        if (res.inscripcion.estado_pago === 'pendiente') {
-          enviarAliasSuelto = true;
+        const nuevosAnotados: string[] = [];
+        if (!res.yaEstabaInscripto) {
+          nuevosAnotados.push(res.inscripcion.jugador.nombre);
         }
 
-        if (!res.yaEstabaInscripto && targetGroupJid) {
+        const extraCount = Math.max(
+          nombresAcomp.length,
+          Math.max(0, cantidadTotal - 1)
+        );
+        let ultimoPartido = res.partido;
+        for (let i = 0; i < extraCount; i++) {
+          const nomInv = nombresAcomp[i] || `Amigo ${i + 1}`;
+          const resInv = await inscribirJugador({
+            partidoId: res.partido.id,
+            telefono: `invitado_${Date.now()}_${i + 1}`,
+            nombre: `${nomInv} (inv. ${res.inscripcion.jugador.nombre})`,
+            nombreExplicit: true,
+          });
+          nuevosAnotados.push(nomInv);
+          ultimoPartido = resInv.partido;
+        }
+
+        if (
+          (nuevosAnotados.length > 0 || res.inscripcion.estado_pago === 'pendiente') &&
+          (yaNotificados === 0 || extraCount > 0)
+        ) {
+          enviarAliasSuelto = true;
+          await incrementSenaNotifiedCount(
+            res.partido.id,
+            params.userKey,
+            Math.max(1, nuevosAnotados.length)
+          );
+        }
+
+        if (nuevosAnotados.length > 0 && targetGroupJid) {
           mensajeParaGrupo = {
             grupoJid: targetGroupJid,
-            texto: `⚽ *${res.inscripcion.jugador.nombre}* se sumó a la lista (#${res.posicion}/${res.cuposTotales}):\n\n${formatearMensajePartido(res.partido)}`,
+            texto: `⚽ *${res.inscripcion.jugador.nombre}* se sumó desde privado (${nuevosAnotados.length === 1 ? `#${res.posicion}/${res.cuposTotales}` : `${nuevosAnotados.length} lugares`}):\n\n${formatearMensajePartido(ultimoPartido)}`,
           };
         }
 
         return {
           ok: true,
           ya_estaba_inscripto: res.yaEstabaInscripto,
+          nuevos_anotados: nuevosAnotados,
+          sena_total_a_transferir: formatearMonedaARS(
+            env.MONTO_SENA * Math.max(1, nuevosAnotados.length)
+          ),
           posicion: res.posicion,
           cupos_totales: res.cuposTotales,
           nombre_registrado: res.inscripcion.jugador.nombre,
@@ -323,6 +384,7 @@ ${contextoPrivado}`;
         });
 
         enviarAliasSuelto = true;
+        await incrementSenaNotifiedCount(partido.id, params.userKey, 1);
 
         if (targetGroupJid) {
           mensajeParaGrupo = {
@@ -382,6 +444,9 @@ ${contextoPrivado}`;
 
       if (name === 'enviar_alias_copiable') {
         enviarAliasSuelto = true;
+        if (partido) {
+          await incrementSenaNotifiedCount(partido.id, params.userKey, 1);
+        }
         return {
           ok: true,
           alias: env.ALIAS_PAGO,

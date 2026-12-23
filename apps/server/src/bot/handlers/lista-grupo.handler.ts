@@ -9,6 +9,10 @@ import {
 } from '../../modules/inscripciones/inscripciones.service.js';
 import { formatearMonedaARS, telefonoToJid } from '../../utils/phone.js';
 import {
+  getSenaNotifiedCount,
+  incrementSenaNotifiedCount,
+} from '../context/chat-context.js';
+import {
   formatearDmDatosPago,
   formatearMensajePartido,
 } from '../templates/messages.js';
@@ -138,7 +142,7 @@ export async function handleListaPegadaEnGrupo(params: {
     .filter((e) => !e.matched)
     .map((e) => e.insc);
 
-  // Si la lista pegada es idéntica a la actual (ej: el admin acaba de publicar la lista en el grupo), no hacer nada
+  // Si la lista pegada es idéntica a la actual, no hacer nada
   if (nuevosEnLista.length === 0 && faltantesEnLista.length === 0) {
     return true;
   }
@@ -158,19 +162,17 @@ export async function handleListaPegadaEnGrupo(params: {
     inscripcionRemitente &&
     faltantesEnLista.some((f) => f.id === inscripcionRemitente.id)
   ) {
-    const baja = await darDeBajaInscripcion({
+    await darDeBajaInscripcion({
       inscripcionId: inscripcionRemitente.id,
     });
 
-    const avisoTardia = baja.esBajaTardia
-      ? ` _(registrada como baja tardía <${env.HORAS_LIMITE_BAJA}h)_`
-      : '';
-
-    await params.sendTrackedMessage(
-      params.remoteJid,
-      `🔄 *${inscripcionRemitente.jugador.nombre}* liberó su lugar${avisoTardia}:\n\n${formatearMensajePartido(baja.partido)}`,
-      params.msg
-    );
+    try {
+      await params.sock.sendMessage(params.remoteJid, {
+        react: { text: '🔄', key: params.msg.key },
+      });
+    } catch {
+      // Ignorar
+    }
     return true;
   }
 
@@ -178,19 +180,24 @@ export async function handleListaPegadaEnGrupo(params: {
     return true;
   }
 
-  const senaStr = formatearMonedaARS(env.MONTO_SENA);
-  const pisaronLaLista = faltantesEnLista.length > 0 && nuevosEnLista.length > 0;
+  const pisaronLaLista =
+    !params.msg.key.fromMe &&
+    faltantesEnLista.length > 0 &&
+    nuevosEnLista.length > 0;
+
   let remitenteAsignado = Boolean(inscripcionRemitente);
+  const nombresParaRemitente: string[] = [];
+  let primeraPosicionRemitente = 1;
   const nombresCargados: string[] = [];
-  const invitadosSinTelefono: string[] = [];
 
   for (const nuevo of nuevosEnLista) {
-    // 1. ¿El remitente aún no estaba anotado y se acaba de anotar él mismo?
+    // 1. ¿El remitente aún no estaba anotado y se acaba de anotar él mismo? (no aplica si el mensaje es del admin)
     const coincidePushName =
       Boolean(params.pushName) &&
       normalizarNombreComparacion(params.pushName!) === nuevo.norm;
 
     const asignarAlRemitente =
+      !params.msg.key.fromMe &&
       !remitenteAsignado &&
       (nuevosEnLista.length === 1 || coincidePushName) &&
       Boolean(params.telefonoRemitente || params.whatsappLidRemitente);
@@ -210,13 +217,10 @@ export async function handleListaPegadaEnGrupo(params: {
       );
 
       if (res.inscripcion.estado_pago === 'pendiente') {
-        const dmTexto = formatearDmDatosPago({
-          nombreJugador: res.inscripcion.jugador.nombre,
-          partido: res.partido,
-          posicion: res.posicion,
-        });
-        await params.sendTrackedMessage(params.privateReplyJid, dmTexto);
-        await params.sendTrackedMessage(params.privateReplyJid, env.ALIAS_PAGO);
+        if (nombresParaRemitente.length === 0) {
+          primeraPosicionRemitente = res.posicion;
+        }
+        nombresParaRemitente.push(res.inscripcion.jugador.nombre);
       }
       continue;
     }
@@ -245,34 +249,52 @@ export async function handleListaPegadaEnGrupo(params: {
       );
 
       if (res.inscripcion.estado_pago === 'pendiente') {
-        const jidCrm = telefonoToJid(jugadorCrm.telefono);
-        const dmTexto = formatearDmDatosPago({
-          nombreJugador: res.inscripcion.jugador.nombre,
-          partido: res.partido,
-          posicion: res.posicion,
-        });
-        await params.sendTrackedMessage(jidCrm, dmTexto);
-        await params.sendTrackedMessage(jidCrm, env.ALIAS_PAGO);
+        const yaNotificado = await getSenaNotifiedCount(
+          partido.id,
+          jugadorCrm.telefono
+        );
+        if (yaNotificado === 0) {
+          const jidCrm = telefonoToJid(jugadorCrm.telefono);
+          const dmTexto = formatearDmDatosPago({
+            nombreJugador: res.inscripcion.jugador.nombre,
+            partido: res.partido,
+            posicion: res.posicion,
+          });
+          await params.sendTrackedMessage(jidCrm, dmTexto).catch(() => {});
+          await params.sendTrackedMessage(jidCrm, env.ALIAS_PAGO).catch(() => {});
+          await incrementSenaNotifiedCount(partido.id, jugadorCrm.telefono, 1);
+        }
       }
       continue;
     }
 
     // 3. Invitado / tercero agregado en la lista cuyo teléfono aún no conocemos
+    const anfitrion = jugadorRemitente?.nombre || params.pushName;
+    const guestLabel =
+      !params.msg.key.fromMe && anfitrion
+        ? `${nuevo.nombre} (inv. ${anfitrion})`
+        : nuevo.nombre;
+
     const guestPhone = `invitado_${Date.now()}_${nuevo.slot}`;
     const res = await inscribirJugador({
       partidoId: partido.id,
       telefono: guestPhone,
-      nombre: nuevo.nombre,
+      nombre: guestLabel,
       nombreExplicit: true,
     });
 
     nombresCargados.push(
       `*${res.inscripcion.jugador.nombre}* (#${res.posicion}/${res.cuposTotales})`
     );
-    invitadosSinTelefono.push(res.inscripcion.jugador.nombre);
+    if (!params.msg.key.fromMe) {
+      if (nombresParaRemitente.length === 0) {
+        primeraPosicionRemitente = res.posicion;
+      }
+      nombresParaRemitente.push(nuevo.nombre);
+    }
   }
 
-  // Reacción rápida con pelota al mensaje de la lista
+  // Reacción discreta en el grupo (sin reenviar ni pisar la lista que ya mandó la gente)
   try {
     await params.sock.sendMessage(params.remoteJid, {
       react: { text: '⚽', key: params.msg.key },
@@ -281,40 +303,68 @@ export async function handleListaPegadaEnGrupo(params: {
     // Ignorar si falla la reacción
   }
 
-  // Si alguien anotó a un amigo sin teléfono registrado, le avisamos por privado a quien lo anotó cómo señar
-  if (invitadosSinTelefono.length > 0) {
-    await params.sendTrackedMessage(
-      params.privateReplyJid,
-      `🙌 Anoté en la lista a *${invitadosSinTelefono.join(', ')}*.\nComo no tengo su número agendado, decile que nos escriba a este WhatsApp (o mandame vos su comprobante aclarando el nombre) tras transferir la seña de *${senaStr}* al alias *${env.ALIAS_PAGO}*.`
-    );
+  // Enviar 1 único DM consolidado al remitente por todos los lugares que anotó (si no es el admin y no fue ya notificado)
+  if (!params.msg.key.fromMe && nombresParaRemitente.length > 0) {
+    const senderKey =
+      params.telefonoRemitente ||
+      params.whatsappLidRemitente ||
+      params.privateReplyJid;
+    const partidoActual = await obtenerPartidoActivoDetalle();
+    const yaNotificados = await getSenaNotifiedCount(partido.id, senderKey);
+
+    if (partidoActual && yaNotificados === 0) {
+      const dmTexto = formatearDmDatosPago({
+        nombreJugador:
+          jugadorRemitente?.nombre ||
+          params.pushName ||
+          nombresParaRemitente[0] ||
+          'crack',
+        partido: partidoActual,
+        posicion: primeraPosicionRemitente,
+        cantidadLugares: nombresParaRemitente.length,
+        nombresAnotados: nombresParaRemitente,
+      });
+      await params
+        .sendTrackedMessage(params.privateReplyJid, dmTexto)
+        .catch(() => {});
+      await params
+        .sendTrackedMessage(params.privateReplyJid, env.ALIAS_PAGO)
+        .catch(() => {});
+      await incrementSenaNotifiedCount(
+        partido.id,
+        senderKey,
+        nombresParaRemitente.length
+      );
+    } else if (partidoActual && yaNotificados > 0) {
+      // Ya le habíamos pedido seña antes, pero acaba de sumar más lugares nuevos en esta lista
+      const extraSena = formatearMonedaARS(
+        env.MONTO_SENA * nombresParaRemitente.length
+      );
+      await params
+        .sendTrackedMessage(
+          params.privateReplyJid,
+          `🙌 Sumé también ${nombresParaRemitente.length === 1 ? 'a' : 'a los'} *${nombresParaRemitente.join(', ')}*. Por ${nombresParaRemitente.length === 1 ? 'ese lugar nuevo' : `esos ${nombresParaRemitente.length} lugares nuevos`} sumale *${extraSena}* de seña al alias *${env.ALIAS_PAGO}* y mandame el comprobante por acá.`
+        )
+        .catch(() => {});
+      await incrementSenaNotifiedCount(
+        partido.id,
+        senderKey,
+        nombresParaRemitente.length
+      );
+    }
   }
 
-  const partidoActualizado = await obtenerPartidoActivoDetalle();
-
-  // Si pisaron la lista por accidente, avisamos y publicamos la lista corregida con todos
-  if (pisaronLaLista && partidoActualizado) {
-    await params.sendTrackedMessage(
-      params.remoteJid,
-      `⚠️ *¡Ojo que se había pisado la lista!* Sumé a ${nombresCargados.join(', ')} sin borrar a los que ya estaban:\n\n${formatearMensajePartido(partidoActualizado)}`,
-      params.msg
-    );
-    return true;
+  // Solo intervenir en el grupo si alguien pisó/borró por accidente a jugadores que ya estaban anotados
+  if (pisaronLaLista) {
+    const partidoActualizado = await obtenerPartidoActivoDetalle();
+    if (partidoActualizado) {
+      await params.sendTrackedMessage(
+        params.remoteJid,
+        `⚠️ *¡Ojo que se había pisado la lista!* Sumé a ${nombresCargados.join(', ')} sin borrar a los que ya estaban:\n\n${formatearMensajePartido(partidoActualizado)}`,
+        params.msg
+      );
+    }
   }
-
-  const avisoDm =
-    invitadosSinTelefono.length === nuevosEnLista.length
-      ? `Te mandé info por privado para la seña (${senaStr}).`
-      : `Envié el alias (*${env.ALIAS_PAGO}*) por privado para la seña de ${senaStr}.`;
-
-  const bloqueLista = partidoActualizado
-    ? `\n\n${formatearMensajePartido(partidoActualizado)}`
-    : '';
-
-  await params.sendTrackedMessage(
-    params.remoteJid,
-    `⚽ Sumado ${nombresCargados.join(', ')}. ${avisoDm}${bloqueLista}`,
-    params.msg
-  );
 
   return true;
 }

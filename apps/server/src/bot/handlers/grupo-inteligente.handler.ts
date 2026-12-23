@@ -12,16 +12,16 @@ import { DomainError } from '../../utils/errors.js';
 import { formatearFechaHoraAR, formatearMonedaARS } from '../../utils/phone.js';
 import { handleBajaCommand } from '../commands/baja.command.js';
 import { handlePartidoCommand } from '../commands/partido.command.js';
-import { handleVoyCommand } from '../commands/voy.command.js';
-import { formatarContextoChat } from '../context/chat-context.js';
+import {
+  formatarContextoChat,
+  getSenaNotifiedCount,
+  incrementSenaNotifiedCount,
+} from '../context/chat-context.js';
 import {
   addEscalacionHumana,
   getEffectiveGeminiApiKey,
 } from '../postgres-auth-state.js';
-import {
-  formatearDmDatosPago,
-  formatearMensajePartido,
-} from '../templates/messages.js';
+import { formatearDmDatosPago } from '../templates/messages.js';
 
 export interface GrupoMessageContext {
   sock: WASocket;
@@ -43,13 +43,17 @@ function norm(s: string): string {
     .trim();
 }
 
-// Expresiones claras de asistencia en un grupo argentino de fútbol ("estoy", "voy", "me sumo", "juego", "+1", etc.)
-const ASISTENCIA_DIRECTA_REGEX =
+// 1 lugar solo ("estoy", "yo estoy", "voy", "me sumo", "juego", "presente")
+const ASISTENCIA_UNO_REGEX =
   /^(?:(?:si+|sí+|dale|che|buenas|hola|yo)\s*[,.!]?\s*)?(?:estoy+|voy+|juego+|me\s+anoto|anotame|anotenme|me\s+sumo|sumame|me\s+prendo|presente|adentro|contame|cuenten\s+conmigo|uno\s+m[aá]s|me\s+apunto)(?:\s+(?:yo|tambi[eé]n|tb|para\s+(?:el\s+)?(?:f5|f7|s[aá]bado|domingo|lunes|martes|mi[eé]rcoles|jueves|viernes|partido|hoy|ma[ñn]ana)))?[\s!.]*$/i;
 
-// "voy +1", "estoy +1", "voy con mi amigo Tincho", "estoy Mati", "anotalo a Tincho"
-const ASISTENCIA_CON_NOMBRE_O_MAS_UNO_REGEX =
-  /^(?:(?:yo\s+)?(?:estoy|voy|anotame|sumame)\s+(?:\+1|con\s+(?:un\s+amigo|1)|(?:como\s+)?([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,28}))|(?:anot[aá](?:lo)?|sum[aá](?:lo)?)\s+a\s+([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,28}))[\s!.]*$/i;
+// Cantidad explícita ("estoy +1", "voy +2", "somos 3", "estoy con 2 amigos", "voy con un amigo")
+const ASISTENCIA_CANTIDAD_REGEX =
+  /^(?:(?:yo\s+)?(?:estoy|voy|juego|me\s+anoto|me\s+sumo)\s*(?:\+\s*(\d{1,2})|\s+con\s+(un|una|dos|tres|cuatro|cinco|\d{1,2})(?:\s+(?:amigo|amigos|pibes|chicos|compa[ñn]eros|m[aá]s))?)|(?:somos|vamos)\s+(\d{1,2}|dos|tres|cuatro|cinco|seis)(?:\s+(?:seguros|fijos|amigos|pibes|chicos))?)[\s!.]*$/i;
+
+// Nombre explícito o tercero ("estoy Mati", "anotalo a Tincho", "voy con Lucas")
+const ASISTENCIA_CON_NOMBRE_REGEX =
+  /^(?:(?:yo\s+)?(?:estoy|voy|anotame|sumame)\s+(?:como\s+)?([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,25})|(?:anot[aá](?:lo)?|sum[aá](?:lo)?)\s+a\s+([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,25}))[\s!.]*$/i;
 
 const BAJA_DIRECTA_REGEX =
   /^(?:me\s+bajo|no\s+voy|no\s+puedo\s+ir|bajame|borrame|sacame\s+de\s+la\s+lista|no\s+llego)[\s!.]*$/i;
@@ -57,71 +61,181 @@ const BAJA_DIRECTA_REGEX =
 const CONSULTA_LISTA_REGEX =
   /^(?:lista|ver\s+lista|pasa\s+la\s+lista|pas[aá]\s+la\s+lista|como\s+va\s+la\s+lista|hay\s+partido\??|cu[aá]ndo\s+(?:jugamos|se\s+juega|es)\??|d[oó]nde\s+(?:jugamos|se\s+juega|es)\??|quienes\s+van\??|cu[aá]ntos\s+(?:van|faltan|somos)\??|queda\s+lugar\??|hay\s+lugar\??)[\s!?]*$/i;
 
-// Palabras clave para decidir cuándo consultar a la IA en mensajes conversacionales del grupo (evitando gastar cuota en chistes sueltos)
 const TRIGGER_IA_GRUPO_REGEX =
-  /\b(?:fulbi|estoy|voy|juego|anot|sumo|sum[aá]|prendo|bajo|borr|sac[aá]|partido|turno|cancha|lista|lugar|cupo|falta|somos|cuanto|cuesta|sale|precio|se[ñn]a|alias|cbu|comprobante|transfer|pagu|llueve|lluvia|suspende|viento|hora|horario|amigo|invitado|primo|hermano|\+1|\+2)\b|\?/i;
+  /\b(?:fulbi|estoy|voy|juego|anot|sumo|sum[aá]|prendo|bajo|borr|sac[aá]|partido|turno|cancha|lista|lugar|cupo|falta|somos|vamos|llevo|traigo|invito|cuanto|cuesta|sale|precio|se[ñn]a|alias|cbu|comprobante|transfer|pagu|llueve|lluvia|suspende|viento|hora|horario|amigo|primo|hermano|\+\s*\d)\b|\?/i;
 
-async function anotarInvitadoDesdeGrupo(
-  ctx: GrupoMessageContext,
-  nombreInvitado: string
-): Promise<void> {
+function palabraACantidad(raw?: string): number {
+  if (!raw) return 0;
+  const k = norm(raw);
+  const map: Record<string, number> = {
+    un: 1,
+    una: 1,
+    uno: 1,
+    dos: 2,
+    tres: 3,
+    cuatro: 4,
+    cinco: 5,
+    seis: 6,
+  };
+  if (map[k] !== undefined) return map[k]!;
+  const num = Number(k);
+  return Number.isFinite(num) ? num : 0;
+}
+
+/**
+ * Procesa una inscripción grupal ("quien anota a cuantos"), carga cada lugar en DB,
+ * reacciona discretamente en el grupo sin spamear ni reenviar listas,
+ * y envía 1 mensaje privado pidiendo la seña total ($3.000 x cantidad) si no se notificó aún.
+ */
+async function ejecutarInscripcionDesdeGrupo(params: {
+  ctx: GrupoMessageContext;
+  incluirRemitente: boolean;
+  cantidadTotal: number;
+  nombresInvitados?: string[];
+  nombreRemitenteExplicito?: string;
+}): Promise<void> {
+  const { ctx } = params;
   const partido = await obtenerPartidoActivoDetalle();
   if (!partido) {
-    await ctx.sendTrackedMessage(
-      ctx.remoteJid,
-      '📭 No hay ningún partido abierto en este momento.',
-      ctx.msg
+    throw new DomainError(
+      'No hay ningún partido abierto en este momento.',
+      'NO_ACTIVE_MATCH',
+      404
     );
-    return;
   }
 
-  const jugadorAnfitrion = await buscarJugadorPorIdentidad({
+  const jugadorExistente = await buscarJugadorPorIdentidad({
     telefono: ctx.telefono,
     whatsappLid: ctx.whatsappLid,
   });
-  const anfitrion = jugadorAnfitrion?.nombre || ctx.pushName;
-  const label = anfitrion
-    ? `${nombreInvitado} (inv. ${anfitrion})`
-    : nombreInvitado;
 
-  const res = await inscribirJugador({
-    partidoId: partido.id,
-    telefono: `invitado_${Date.now()}`,
-    nombre: label,
-    nombreExplicit: true,
-  });
+  const senderName =
+    params.nombreRemitenteExplicito?.trim() ||
+    jugadorExistente?.nombre ||
+    ctx.pushName?.trim() ||
+    'Jugador';
 
+  const senderKey = ctx.telefono || ctx.whatsappLid || ctx.privateReplyJid;
+  const anotadosNuevos: Array<{ nombre: string; posicion: number }> = [];
+  let yaEstabaPrevio = false;
+  let posicionPrevio = 1;
+  let estadoPagoPrevio = 'pendiente';
+
+  // 1. Anotar al remitente si corresponde
+  if (params.incluirRemitente) {
+    const resSelf = await inscribirJugador({
+      partidoId: partido.id,
+      telefono: ctx.telefono,
+      whatsappLid: ctx.whatsappLid,
+      nombre: senderName,
+      nombreExplicit: Boolean(params.nombreRemitenteExplicito),
+    });
+
+    if (!resSelf.yaEstabaInscripto) {
+      anotadosNuevos.push({
+        nombre: resSelf.inscripcion.jugador.nombre,
+        posicion: resSelf.posicion,
+      });
+    } else {
+      yaEstabaPrevio = true;
+      posicionPrevio = resSelf.posicion;
+      estadoPagoPrevio = resSelf.inscripcion.estado_pago;
+    }
+  }
+
+  // 2. Anotar a los acompañantes / invitados (por nombres o por cantidad)
+  const invitadosNombres = (params.nombresInvitados ?? [])
+    .map((x) => x.trim())
+    .filter(Boolean);
+
+  const cuposAdicionales = params.incluirRemitente
+    ? Math.max(invitadosNombres.length, Math.max(0, params.cantidadTotal - 1))
+    : Math.max(invitadosNombres.length, Math.max(1, params.cantidadTotal));
+
+  for (let i = 0; i < cuposAdicionales; i++) {
+    const nombreInv = invitadosNombres[i] || `Amigo ${i + 1}`;
+    const label = `${nombreInv} (inv. ${senderName})`;
+    const guestPhone = `invitado_${Date.now()}_${i + 1}`;
+
+    const resInv = await inscribirJugador({
+      partidoId: partido.id,
+      telefono: guestPhone,
+      nombre: label,
+      nombreExplicit: true,
+    });
+
+    anotadosNuevos.push({
+      nombre: nombreInv,
+      posicion: resInv.posicion,
+    });
+  }
+
+  // Reaccionar con ⚽ en el grupo (silencioso, sin reenviar ni pisar la conversación)
   try {
     await ctx.sock.sendMessage(ctx.remoteJid, {
       react: { text: '⚽', key: ctx.msg.key },
     });
   } catch {
-    // Ignorar error de reacción
+    // Ignorar
   }
 
-  const senaStr = formatearMonedaARS(env.MONTO_SENA);
-  await ctx.sendTrackedMessage(
-    ctx.privateReplyJid,
-    `🙌 Anoté en la lista a *${res.inscripcion.jugador.nombre}* (#${res.posicion}/${res.cuposTotales}).\nPodés mandarme vos el comprobante de su seña (*${senaStr}*) aclarando su nombre, o decirle que nos escriba a este chat.`
-  );
-  await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO);
+  const partidoActual = await obtenerPartidoActivoDetalle();
+  if (!partidoActual) return;
 
-  await ctx.sendTrackedMessage(
-    ctx.remoteJid,
-    `⚽ Sumado *${res.inscripcion.jugador.nombre}* (#${res.posicion}/${res.cuposTotales}). Te pasé el alias por privado para la seña.\n\n${formatearMensajePartido(res.partido)}`,
-    ctx.msg
-  );
+  const yaNotificadosAntes = await getSenaNotifiedCount(partido.id, senderKey);
+
+  // Caso: Solo dijo "estoy", ya estaba anotado y ya se le había pedido la seña -> no repetir DM
+  if (anotadosNuevos.length === 0 && yaEstabaPrevio) {
+    if (estadoPagoPrevio === 'pendiente' && yaNotificadosAntes === 0) {
+      const dmTexto = formatearDmDatosPago({
+        nombreJugador: senderName,
+        partido: partidoActual,
+        posicion: posicionPrevio,
+      });
+      await ctx.sendTrackedMessage(ctx.privateReplyJid, dmTexto).catch(() => {});
+      await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO).catch(() => {});
+      await incrementSenaNotifiedCount(partido.id, senderKey, 1);
+    }
+    return;
+  }
+
+  if (anotadosNuevos.length === 0) return;
+
+  // Enviar 1 DM privado pidiendo la seña por los lugares nuevos (si el admin/bot no lo envió ya)
+  if (yaNotificadosAntes === 0) {
+    const dmTexto = formatearDmDatosPago({
+      nombreJugador: senderName,
+      partido: partidoActual,
+      posicion: anotadosNuevos[0]!.posicion,
+      cantidadLugares: anotadosNuevos.length,
+      nombresAnotados: anotadosNuevos.map((a) => a.nombre),
+    });
+    await ctx.sendTrackedMessage(ctx.privateReplyJid, dmTexto).catch(() => {});
+    await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO).catch(() => {});
+    await incrementSenaNotifiedCount(partido.id, senderKey, anotadosNuevos.length);
+  } else {
+    const extraSena = formatearMonedaARS(env.MONTO_SENA * anotadosNuevos.length);
+    await ctx
+      .sendTrackedMessage(
+        ctx.privateReplyJid,
+        `🙌 ¡Hola *${senderName}*! Sumé también ${anotadosNuevos.length === 1 ? '1 lugar más' : `${anotadosNuevos.length} lugares más`} (*${anotadosNuevos.map((a) => a.nombre).join(', ')}*).\nPor ${anotadosNuevos.length === 1 ? 'ese lugar' : 'esos lugares'} sumale *${extraSena}* de seña al alias *${env.ALIAS_PAGO}* y mandame la captura por acá.`
+      )
+      .catch(() => {});
+    await incrementSenaNotifiedCount(partido.id, senderKey, anotadosNuevos.length);
+  }
 }
 
 interface AiGroupDecision {
   action:
     | 'ignorar'
-    | 'anotar_remitente'
-    | 'anotar_invitado'
+    | 'anotar'
     | 'baja_remitente'
     | 'responder'
     | 'derivar_humanos';
-  nombre?: string;
+  incluir_remitente?: boolean;
+  cantidad_total?: number;
+  nombres_invitados?: string[];
+  nombre_remitente?: string;
   respuesta?: string;
   motivo_derivacion?: string;
 }
@@ -132,76 +246,71 @@ export async function handleMensajeNaturalGrupo(
   const texto = ctx.texto.trim();
   const n = norm(texto);
 
-  // 1. Confirmaciones directas ("estoy", "yo estoy", "voy", "me sumo", etc.)
-  if (ASISTENCIA_DIRECTA_REGEX.test(n)) {
-    try {
-      await ctx.sock.sendMessage(ctx.remoteJid, {
-        react: { text: '⚽', key: ctx.msg.key },
-      });
-    } catch {
-      // Ignorar
-    }
+  // Si es un mensaje del propio teléfono admin (Mi Potrero), nunca interrumpir ni duplicar respuestas en el grupo
+  if (ctx.msg.key.fromMe) {
+    return false;
+  }
 
-    const respuesta = await handleVoyCommand({
-      telefono: ctx.telefono,
-      whatsappLid: ctx.whatsappLid,
-      pushName: ctx.pushName,
-      argText: '',
-      isGroup: true,
-      sendPrivateDm: async (dmText: string) => {
-        await ctx.sendTrackedMessage(ctx.privateReplyJid, dmText);
-        await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO);
-      },
+  // 1. "estoy", "yo estoy", "voy", "me sumo", "juego" -> 1 lugar
+  if (ASISTENCIA_UNO_REGEX.test(n)) {
+    await ejecutarInscripcionDesdeGrupo({
+      ctx,
+      incluirRemitente: true,
+      cantidadTotal: 1,
     });
-    await ctx.sendTrackedMessage(ctx.remoteJid, respuesta, ctx.msg);
     return true;
   }
 
-  // 2. "voy +1", "estoy +1", "estoy Mati", "anotalo a Lucas"
-  const matchConNombre = texto.match(ASISTENCIA_CON_NOMBRE_O_MAS_UNO_REGEX);
-  if (matchConNombre) {
-    const esMasUno = /\+1|\bcon\s+(?:un\s+amigo|1)\b/i.test(texto);
-    const nombreCapturado = (matchConNombre[1] || matchConNombre[2] || '').trim();
+  // 2. "estoy +1", "voy +2", "somos 3", "estoy con 2 amigos" -> N lugares
+  const matchCantidad = texto.match(ASISTENCIA_CANTIDAD_REGEX);
+  if (matchCantidad) {
+    const plusRaw = matchCantidad[1];
+    const conRaw = matchCantidad[2];
+    const somosRaw = matchCantidad[3];
+
+    let total = 1;
+    if (plusRaw) {
+      total = 1 + palabraACantidad(plusRaw);
+    } else if (conRaw) {
+      total = 1 + palabraACantidad(conRaw);
+    } else if (somosRaw) {
+      total = Math.max(1, palabraACantidad(somosRaw));
+    }
+
+    await ejecutarInscripcionDesdeGrupo({
+      ctx,
+      incluirRemitente: true,
+      cantidadTotal: Math.min(14, total),
+    });
+    return true;
+  }
+
+  // 3. "estoy Mati", "anotalo a Tincho"
+  const matchNombre = texto.match(ASISTENCIA_CON_NOMBRE_REGEX);
+  if (matchNombre) {
+    const nombreCapturado = (matchNombre[1] || matchNombre[2] || '').trim();
     const esAnoteTercero = /^(?:anot[aá](?:lo)?|sum[aá](?:lo)?)\s+a\b/i.test(texto);
 
     if (esAnoteTercero && nombreCapturado) {
-      await anotarInvitadoDesdeGrupo(ctx, nombreCapturado);
-      return true;
-    }
-
-    if (esMasUno) {
-      const resp = await handleVoyCommand({
-        telefono: ctx.telefono,
-        whatsappLid: ctx.whatsappLid,
-        pushName: ctx.pushName,
-        argText: '',
-        isGroup: true,
-        sendPrivateDm: async (dmText: string) => {
-          await ctx.sendTrackedMessage(ctx.privateReplyJid, dmText);
-          await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO);
-        },
+      await ejecutarInscripcionDesdeGrupo({
+        ctx,
+        incluirRemitente: false,
+        cantidadTotal: 1,
+        nombresInvitados: [nombreCapturado],
       });
-      await ctx.sendTrackedMessage(ctx.remoteJid, resp, ctx.msg);
-      await anotarInvitadoDesdeGrupo(ctx, 'Amigo');
       return true;
     }
 
-    const resp = await handleVoyCommand({
-      telefono: ctx.telefono,
-      whatsappLid: ctx.whatsappLid,
-      pushName: ctx.pushName,
-      argText: nombreCapturado,
-      isGroup: true,
-      sendPrivateDm: async (dmText: string) => {
-        await ctx.sendTrackedMessage(ctx.privateReplyJid, dmText);
-        await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO);
-      },
+    await ejecutarInscripcionDesdeGrupo({
+      ctx,
+      incluirRemitente: true,
+      cantidadTotal: 1,
+      nombreRemitenteExplicito: nombreCapturado,
     });
-    await ctx.sendTrackedMessage(ctx.remoteJid, resp, ctx.msg);
     return true;
   }
 
-  // 3. Bajas directas ("me bajo", "no voy", "no puedo ir", etc.)
+  // 4. Bajas directas ("me bajo", "no voy", "no puedo ir")
   if (BAJA_DIRECTA_REGEX.test(n)) {
     const resp = await handleBajaCommand({
       telefono: ctx.telefono,
@@ -211,19 +320,14 @@ export async function handleMensajeNaturalGrupo(
     return true;
   }
 
-  // 4. Consultas directas sobre la lista o el partido
+  // 5. Consultas explícitas sobre la lista o el partido
   if (CONSULTA_LISTA_REGEX.test(n)) {
     const resp = await handlePartidoCommand();
     await ctx.sendTrackedMessage(ctx.remoteJid, resp, ctx.msg);
     return true;
   }
 
-  // 5. Clasificación contextual con Fulbi IA (Gemini) leyendo las últimas líneas del grupo
-  // Si el mensaje lo escribió el propio teléfono admin (fromMe) sin mencionar "Fulbi", no interrumpir su charla
-  if (ctx.msg.key.fromMe && !/\bfulbi\b/i.test(n)) {
-    return false;
-  }
-
+  // 6. Lectura profunda de contexto con Fulbi IA (últimos 40 mensajes del grupo)
   if (!TRIGGER_IA_GRUPO_REGEX.test(n)) {
     return false;
   }
@@ -239,7 +343,7 @@ export async function handleMensajeNaturalGrupo(
       telefono: ctx.telefono,
       whatsappLid: ctx.whatsappLid,
     }),
-    formatarContextoChat(ctx.remoteJid, 15),
+    formatarContextoChat(ctx.remoteJid, 40),
   ]);
 
   if (!partido && !/\bfulbi\b/i.test(n)) {
@@ -255,16 +359,18 @@ export async function handleMensajeNaturalGrupo(
     : 0;
 
   const prompt = `Sos *${env.BOT_NAME}*, el bot organizador del grupo de WhatsApp de *Mi Potrero*.
-Estás leyendo un mensaje en el GRUPO en tiempo real. Tu trabajo es entender el contexto reciente del chat y decidir si tenés que actuar o quedarte callado.
+Leé con mucha atención TODO el historial reciente del grupo para entender quién está hablando, a quién responde y a cuántos jugadores quiere anotar.
 
 REGLAS ESTRICTAS:
 - Respondé ÚNICAMENTE con un objeto JSON válido (sin markdown ni texto extra).
-- Si es charla normal entre amigos, bromas o comentarios que NO piden anotarse, bajarse ni preguntan por el partido/pago, devolvé {"action":"ignorar"}.
-- Si por el contexto del chat el remitente está confirmando que va a jugar (ej: alguien preguntó "¿falta uno?" y él respondió "acá estoy", "dale me prendo", "yo me sumo", "estoy para el sábado", etc.), devolvé {"action":"anotar_remitente"}.
-- Si pide anotar a un tercero/amigo (ej: "anotalo a Santi", "llevo a mi hermano Leo"), devolvé {"action":"anotar_invitado","nombre":"Santi"}.
-- Si avisa que se baja / no va a poder ir al partido, devolvé {"action":"baja_remitente"}.
-- Si pregunta algo concreto sobre el partido (cancha, hora, precio, seña de $${env.MONTO_SENA}, alias "${env.ALIAS_PAGO}", cuántos faltan, o te habla directo como "Fulbi"), devolvé {"action":"responder","respuesta":"texto corto estilo WhatsApp argentino"}.
-- Si pregunta algo que solo los organizadores pueden decidir (ej: si se suspende por lluvia, descuentos, devoluciones, problemas), devolvé {"action":"derivar_humanos","respuesta":"texto breve diciendo que vas a hablar con los chicos de Mi Potrero y ya le contestamos","motivo_derivacion":"resumen corto"}.
+- Si es charla normal, bromas o comentarios sin intención de anotarse, bajarse ni preguntar por el partido, devolvé {"action":"ignorar"}.
+- Si "Mi Potrero (Admin humano)" ya contestó recién exactamente la misma duda en el historial, devolvé {"action":"ignorar"} para no repetir lo que ya envió el administrador.
+- Si el remitente se está anotando solo o anotando a varias personas (ej: "yo estoy", "estoy con 2 amigos", "somos 4", "voy con Lucas y Fede", "anotalo a Tincho", o responde "yo" / "acá estoy" después de que preguntaran quién juega), devolvé:
+  {"action":"anotar","incluir_remitente":true|false,"cantidad_total":NUMBER,"nombres_invitados":["Nombre1",...]}
+  *Importante*: si dice "anotalo a Santi" sin incluirse él, \`incluir_remitente\` es \`false\` y \`cantidad_total\` es 1. Si dice "voy con 2 amigos" o "somos 3", \`incluir_remitente\` es \`true\` y \`cantidad_total\` es 3.
+- Si avisa que se baja del partido, devolvé {"action":"baja_remitente"}.
+- Si pregunta algo concreto sobre el partido (cancha, horario, precio, seña de $${env.MONTO_SENA}, alias "${env.ALIAS_PAGO}", lista, cuántos faltan, o te nombra "Fulbi"), devolvé {"action":"responder","respuesta":"texto corto estilo WhatsApp argentino"}.
+- Si pregunta algo que solo los organizadores humanos pueden decidir (lluvia/suspensión, devoluciones, descuentos, reclamos), devolvé {"action":"derivar_humanos","respuesta":"texto corto diciendo que vas a hablar con los chicos de Mi Potrero y ya le contestamos","motivo_derivacion":"resumen corto"}.
 
 [ESTADO PARTIDO ACTUAL]
 ${
@@ -273,7 +379,7 @@ ${
     : 'NO HAY PARTIDO ABIERTO ACTUALMENTE.'
 }
 
-[CONTEXTO RECIENTE DEL GRUPO]
+[HISTORIAL RECIENTE DEL GRUPO (HASTA 40 MENSAJES)]
 ${contextoGrupo}
 
 [MENSAJE ACTUAL A EVALUAR]
@@ -282,7 +388,7 @@ Mensaje: "${texto}"`;
 
   const client = new GoogleGenAI({ apiKey });
   const ac = new AbortController();
-  const timeout = setTimeout(() => ac.abort(), 9000);
+  const timeout = setTimeout(() => ac.abort(), 9500);
 
   let rawOut = '';
   try {
@@ -290,7 +396,7 @@ Mensaje: "${texto}"`;
       {
         model: 'gemini-3.5-flash-lite',
         input: prompt,
-        generation_config: { temperature: 0.1, max_output_tokens: 260 },
+        generation_config: { temperature: 0.1, max_output_tokens: 300 },
       },
       { signal: ac.signal }
     );
@@ -316,36 +422,24 @@ Mensaje: "${texto}"`;
     return false;
   }
 
-  if (decision.action === 'anotar_remitente') {
-    try {
-      await ctx.sock.sendMessage(ctx.remoteJid, {
-        react: { text: '⚽', key: ctx.msg.key },
-      });
-    } catch {
-      // Ignorar
+  if (decision.action === 'anotar') {
+    if (
+      jugador &&
+      decision.nombre_remitente &&
+      decision.nombre_remitente !== jugador.nombre
+    ) {
+      await actualizarJugador(jugador.id, {
+        nombre: decision.nombre_remitente,
+      }).catch(() => {});
     }
 
-    if (jugador && decision.nombre && decision.nombre !== jugador.nombre) {
-      await actualizarJugador(jugador.id, { nombre: decision.nombre }).catch(() => {});
-    }
-
-    const resp = await handleVoyCommand({
-      telefono: ctx.telefono,
-      whatsappLid: ctx.whatsappLid,
-      pushName: ctx.pushName,
-      argText: decision.nombre || '',
-      isGroup: true,
-      sendPrivateDm: async (dmText: string) => {
-        await ctx.sendTrackedMessage(ctx.privateReplyJid, dmText);
-        await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO);
-      },
+    await ejecutarInscripcionDesdeGrupo({
+      ctx,
+      incluirRemitente: decision.incluir_remitente !== false,
+      cantidadTotal: Math.min(14, Math.max(1, decision.cantidad_total ?? 1)),
+      nombresInvitados: decision.nombres_invitados,
+      nombreRemitenteExplicito: decision.nombre_remitente,
     });
-    await ctx.sendTrackedMessage(ctx.remoteJid, resp, ctx.msg);
-    return true;
-  }
-
-  if (decision.action === 'anotar_invitado' && decision.nombre?.trim()) {
-    await anotarInvitadoDesdeGrupo(ctx, decision.nombre.trim());
     return true;
   }
 
