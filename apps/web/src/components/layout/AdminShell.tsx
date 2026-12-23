@@ -26,8 +26,41 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const [botError, setBotError] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
   const [showAiModal, setShowAiModal] = useState(false);
+  const [showGroupModal, setShowGroupModal] = useState(false);
+  const [groupsList, setGroupsList] = useState<
+    Array<{ id: string; subject: string; size: number }>
+  >([]);
+  const [selectedGroupJid, setSelectedGroupJid] = useState<string>('');
+  const [groupContextFeed, setGroupContextFeed] = useState<
+    Array<{ senderName: string; isFromBot: boolean; text: string; timestampIso: string }>
+  >([]);
+  const [loadingGroups, setLoadingGroups] = useState(false);
   const [aiKeyInput, setAiKeyInput] = useState('');
   const [savingAiKey, setSavingAiKey] = useState(false);
+
+  async function openGroupModal() {
+    setShowGroupModal(true);
+    setLoadingGroups(true);
+    try {
+      const [gRes, dRes] = await Promise.all([
+        api.getBotGroups(),
+        api.getBotDebug(),
+      ]);
+      setGroupsList(gRes.groups);
+      setSelectedGroupJid(gRes.activeGroupJid || '');
+      setGroupContextFeed(dRes.groupContext);
+    } finally {
+      setLoadingGroups(false);
+    }
+  }
+
+  async function handleSaveActiveGroup(groupJid: string) {
+    setSelectedGroupJid(groupJid);
+    const updated = await api.setBotActiveGroup(groupJid);
+    setBotStatus(updated);
+    const dRes = await api.getBotDebug();
+    setGroupContextFeed(dRes.groupContext);
+  }
 
   async function handleSaveAiKey(e: React.FormEvent) {
     e.preventDefault();
@@ -178,6 +211,17 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
               {botStatus?.aiConfigured ? 'IA de Fulbi activa (Editar)' : 'Activar IA de Fulbi (Gratis)'}
             </button>
 
+            {botStatus?.connected && (
+              <button
+                type="button"
+                onClick={openGroupModal}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 px-2.5 text-xs font-semibold bg-emerald-900/80 hover:bg-emerald-800 text-emerald-100 border border-emerald-700/70 transition-colors"
+              >
+                <Users className="h-3.5 w-3.5" />
+                Grupo y Contexto en vivo
+              </button>
+            )}
+
             {botStatus?.state === 'qr_ready' && botStatus.qrDataUrl && (
               <button
                 type="button"
@@ -237,6 +281,79 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
             <p className="text-[11px] text-slate-500">
               El código se actualiza automáticamente si expira.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Grupo Activo y Contexto en vivo */}
+      {showGroupModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                <Users className="h-5 w-5 text-emerald-600" />
+                Grupo de WhatsApp y Contexto
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowGroupModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Grupo principal de Mi Potrero
+              </label>
+              <select
+                disabled={loadingGroups}
+                value={selectedGroupJid}
+                onChange={(e) => handleSaveActiveGroup(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
+              >
+                <option value="">
+                  {loadingGroups ? 'Cargando grupos...' : 'Detectar automáticamente'}
+                </option>
+                {groupsList.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.subject} ({g.size} miembros)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700">
+                  Últimos mensajes leídos por Fulbi
+                </span>
+                <button
+                  type="button"
+                  onClick={openGroupModal}
+                  className="text-xs font-semibold text-emerald-700 hover:underline"
+                >
+                  Refrescar
+                </button>
+              </div>
+              <div className="max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
+                {groupContextFeed.length === 0 ? (
+                  <p className="text-slate-500">
+                    Todavía no llegaron mensajes del grupo desde esta sesión. Apenas alguien escriba en el grupo aparecerá acá.
+                  </p>
+                ) : (
+                  groupContextFeed.map((m, i) => (
+                    <div key={i} className="leading-snug">
+                      <span className="font-bold text-slate-800">
+                        {m.isFromBot ? '🤖 Fulbi' : m.senderName}:
+                      </span>{' '}
+                      <span className="text-slate-600">{m.text}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

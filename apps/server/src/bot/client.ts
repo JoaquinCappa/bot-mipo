@@ -2,6 +2,7 @@ import {
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeWASocket,
+  proto,
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
@@ -14,11 +15,25 @@ import { registerWhatsAppSender } from '../modules/notifications/whatsapp.notifi
 import { normalizarTelefono } from '../utils/phone.js';
 import { recordChatMessage } from './context/chat-context.js';
 import {
+  getCachedGroups,
+  ingestContacts,
+  ingestGroupsMetadata,
+  resolvePhoneFromLid,
+  type GroupSummaryDTO,
+} from './lid-resolver.js';
+import {
   clearPostgresAuthState,
+  getActiveGroupJid,
   getEffectiveGeminiApiKey,
+  setActiveGroupJid,
   usePostgresAuthState,
 } from './postgres-auth-state.js';
-import { dispatchIncomingMessage } from './router.js';
+import {
+  dispatchIncomingMessage,
+  extraerTextoMensaje,
+  resolverIdentidadRemitente,
+} from './router.js';
+import { handleListaPegadaEnGrupo } from './handlers/lista-grupo.handler.js';
 
 const logger = pino({ level: 'warn' });
 
@@ -31,6 +46,48 @@ const sentMessageIds = new Set<string>();
 const processedMessageIds = new Set<string>();
 const recentSentFingerprints = new Map<string, number>();
 const chatQueues = new Map<string, Promise<void>>();
+
+export interface DebugBotEvent {
+  at: string;
+  event: string;
+  type?: string;
+  remoteJid?: string;
+  fromMe?: boolean;
+  participant?: string;
+  stubType?: number | null;
+  hasMessage?: boolean;
+  textPreview?: string;
+  note?: string;
+}
+
+const debugEvents: DebugBotEvent[] = [];
+
+export function pushDebugEvent(evt: Omit<DebugBotEvent, 'at'>): void {
+  debugEvents.unshift({ at: new Date().toISOString(), ...evt });
+  if (debugEvents.length > 50) {
+    debugEvents.length = 50;
+  }
+}
+
+export function getDebugEvents(): DebugBotEvent[] {
+  return debugEvents;
+}
+
+export async function refreshGroupsFromWhatsApp(): Promise<GroupSummaryDTO[]> {
+  if (!activeSocket || botState.state !== 'connected') {
+    return getCachedGroups();
+  }
+  try {
+    const all = await activeSocket.groupFetchAllParticipating();
+    return ingestGroupsMetadata(all);
+  } catch (err) {
+    pushDebugEvent({
+      event: 'groupFetchAllParticipating_error',
+      note: err instanceof Error ? err.message : String(err),
+    });
+    return getCachedGroups();
+  }
+}
 
 function trackSetWithLimit(set: Set<string>, id: string, limit = 800): void {
   set.add(id);
@@ -83,13 +140,14 @@ const botState: {
 
 export async function getBotStatus(): Promise<BotStatusDTO> {
   const geminiKey = await getEffectiveGeminiApiKey(env.GEMINI_API_KEY);
+  const activeGroup = env.GRUPO_PERMITIDO_JID || (await getActiveGroupJid());
   return {
     enabled: env.WHATSAPP_ENABLED,
     connected: botState.state === 'connected',
     state: botState.state,
     qrDataUrl: botState.qrDataUrl,
     phoneNumber: botState.phoneNumber,
-    grupoPermitidoJid: env.GRUPO_PERMITIDO_JID,
+    grupoPermitidoJid: activeGroup,
     aliasPago: env.ALIAS_PAGO,
     lastError: botState.lastError,
     botName: env.BOT_NAME,
@@ -127,15 +185,23 @@ async function sendTrackedMessage(
     throw new Error('Bot de WhatsApp no conectado');
   }
 
-  // Registrar huella ANTES de enviar para evitar carreras si Baileys emite eco antes que resuelva sendMessage
-  recentSentFingerprints.set(makeFingerprint(jid, text), Date.now());
+  // Si intentan enviar a un @lid pero ya conocemos su teléfono real, usar el JID de teléfono
+  let targetJid = jid;
+  if (jid.endsWith('@lid')) {
+    const realPhone = resolvePhoneFromLid(jid);
+    if (realPhone) {
+      targetJid = `${realPhone}@s.whatsapp.net`;
+    }
+  }
+
+  recentSentFingerprints.set(makeFingerprint(targetJid, text), Date.now());
   if (recentSentFingerprints.size > 200) {
     const oldestKey = recentSentFingerprints.keys().next().value;
     if (oldestKey) recentSentFingerprints.delete(oldestKey);
   }
 
   const sent = await activeSocket.sendMessage(
-    jid,
+    targetJid,
     { text },
     quoted ? { quoted } : undefined
   );
@@ -144,8 +210,7 @@ async function sendTrackedMessage(
     trackSetWithLimit(sentMessageIds, sent.key.id);
   }
 
-  // Guardar la respuesta del propio Fulbi en el contexto del chat
-  await recordChatMessage(jid, {
+  await recordChatMessage(targetJid, {
     senderName: env.BOT_NAME,
     telefono: botState.phoneNumber,
     isFromBot: true,
@@ -180,7 +245,6 @@ export async function startWhatsAppBot(): Promise<void> {
   isStartingBot = true;
 
   try {
-    // Cerrar cualquier socket anterior residual antes de abrir uno nuevo
     if (activeSocket) {
       try {
         activeSocket.end(undefined);
@@ -210,6 +274,10 @@ export async function startWhatsAppBot(): Promise<void> {
       browser: ['Fulbi - Mi Potrero', 'Chrome', '1.0.0'],
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      shouldSyncHistoryMessage: (hist) =>
+        hist.syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+        hist.syncType === proto.HistorySync.HistorySyncType.RECENT ||
+        hist.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
     });
 
     activeSocket = sock;
@@ -224,8 +292,85 @@ export async function startWhatsAppBot(): Promise<void> {
 
     sock.ev.on('creds.update', saveCreds);
 
+    sock.ev.on('contacts.upsert', (contacts) => {
+      ingestContacts(contacts);
+    });
+
+    sock.ev.on('contacts.update', (contacts) => {
+      ingestContacts(contacts);
+    });
+
+    // Sincronizar historial reciente al vincular el QR para cargar el contexto del grupo
+    sock.ev.on('messaging-history.set', async ({ contacts, messages }) => {
+      if (activeSocket !== sock) return;
+      if (contacts?.length) {
+        ingestContacts(contacts);
+      }
+      if (!messages?.length) return;
+
+      const ordered = [...messages].sort(
+        (a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0)
+      );
+
+      let syncedGroupMsgs = 0;
+      const latestListByGroup = new Map<string, WAMessage>();
+
+      for (const m of ordered) {
+        const jid = m.key?.remoteJid;
+        if (!jid || !jid.endsWith('@g.us') || !m.message) continue;
+        const txt = extraerTextoMensaje(m);
+        if (!txt) continue;
+
+        const ident = resolverIdentidadRemitente(m, botState.phoneNumber);
+        await recordChatMessage(jid, {
+          senderName:
+            m.pushName?.trim() ||
+            ident?.telefono ||
+            (m.key.fromMe ? 'Mi Potrero' : 'Jugador'),
+          telefono: ident?.telefono ?? null,
+          isFromBot: false,
+          isFromAdmin: Boolean(m.key.fromMe),
+          text: txt,
+        });
+        syncedGroupMsgs++;
+
+        if (txt.includes('\n') && /^\s*1\s*[\.\-\)\:]/m.test(txt)) {
+          latestListByGroup.set(jid, m);
+        }
+      }
+
+      pushDebugEvent({
+        event: 'messaging-history.set',
+        note: `Synced ${syncedGroupMsgs} group msgs, ${latestListByGroup.size} lists`,
+      });
+
+      // Si el grupo activo tenía una lista reciente antes de escanear el QR, sincronizarla silenciosamente
+      const activeGroup = env.GRUPO_PERMITIDO_JID || (await getActiveGroupJid());
+      const targetGroupMsg = activeGroup
+        ? latestListByGroup.get(activeGroup)
+        : Array.from(latestListByGroup.values())[0];
+
+      if (targetGroupMsg && targetGroupMsg.key.remoteJid) {
+        const txt = extraerTextoMensaje(targetGroupMsg);
+        const ident = resolverIdentidadRemitente(targetGroupMsg, botState.phoneNumber);
+        if (ident) {
+          await setActiveGroupJid(targetGroupMsg.key.remoteJid);
+          await handleListaPegadaEnGrupo({
+            sock,
+            msg: targetGroupMsg,
+            texto: txt,
+            remoteJid: targetGroupMsg.key.remoteJid,
+            telefonoRemitente: ident.telefono,
+            whatsappLidRemitente: ident.whatsappLid,
+            privateReplyJid: ident.privateReplyJid,
+            pushName: targetGroupMsg.pushName ?? null,
+            sendTrackedMessage,
+          }).catch(() => {});
+        }
+      }
+    });
+
     sock.ev.on('connection.update', async (update) => {
-      // Ignorar eventos de sockets viejos que ya fueron reemplazados
       if (activeSocket !== sock) return;
 
       const { connection, lastDisconnect, qr } = update;
@@ -246,9 +391,25 @@ export async function startWhatsAppBot(): Promise<void> {
         botState.phoneNumber = sock.user?.id
           ? normalizarTelefono(sock.user.id)
           : null;
+        pushDebugEvent({
+          event: 'connection.open',
+          note: `Connected as +${botState.phoneNumber ?? 'unknown'}`,
+        });
         console.log(
           `✅ [${env.BOT_NAME}] Conectado a WhatsApp como +${botState.phoneNumber ?? 'desconocido'}`
         );
+
+        // Cargar grupos participantes y tabla @lid -> teléfono apenas conecta
+        void refreshGroupsFromWhatsApp().then(async (groups) => {
+          pushDebugEvent({
+            event: 'groups_loaded',
+            note: `${groups.length} groups: ${groups.map((g) => g.subject).join(' | ').slice(0, 200)}`,
+          });
+          const saved = await getActiveGroupJid();
+          if (!saved && groups.length === 1) {
+            await setActiveGroupJid(groups[0]!.id);
+          }
+        });
       }
 
       if (connection === 'close') {
@@ -265,6 +426,11 @@ export async function startWhatsAppBot(): Promise<void> {
         botState.qrDataUrl = null;
         botState.phoneNumber = null;
         botState.lastError = lastDisconnect?.error?.message ?? null;
+
+        pushDebugEvent({
+          event: 'connection.close',
+          note: `status=${statusCode ?? '?'} err=${botState.lastError ?? ''}`,
+        });
 
         if (loggedOut) {
           console.warn(
@@ -285,27 +451,38 @@ export async function startWhatsAppBot(): Promise<void> {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (activeSocket !== sock || isShuttingDown) return;
-      if (type !== 'notify' && type !== 'append') return;
 
       const ahoraSec = Math.floor(Date.now() / 1000);
 
       for (const msg of messages) {
-        if (!msg.message || !msg.key?.id || !msg.key.remoteJid) continue;
+        const remoteJid = msg.key?.remoteJid;
+        const txt = msg.message ? extraerTextoMensaje(msg) : '';
 
-        // Para eventos 'append' (sincronización / mensajes propios desde el celu), aceptar solo mensajes recientes (< 2 min)
+        pushDebugEvent({
+          event: 'messages.upsert',
+          type,
+          remoteJid: remoteJid ?? undefined,
+          fromMe: Boolean(msg.key?.fromMe),
+          participant: msg.key?.participant ?? undefined,
+          stubType: msg.messageStubType ?? null,
+          hasMessage: Boolean(msg.message),
+          textPreview: txt.slice(0, 80),
+        });
+
+        if (!msg.message || !msg.key?.id || !remoteJid) continue;
+        if (type !== 'notify' && type !== 'append') continue;
+
         if (type === 'append') {
           const ts = Number(msg.messageTimestamp || 0);
-          if (!ts || ahoraSec - ts > 120) continue;
+          if (!ts || ahoraSec - ts > 180) continue;
         }
 
-        // Anti-eco y deduplicación estricta para que no se pise solo
         if (sentMessageIds.has(msg.key.id) || processedMessageIds.has(msg.key.id)) {
           continue;
         }
         trackSetWithLimit(processedMessageIds, msg.key.id);
 
-        const chatJid = msg.key.remoteJid;
-        enqueueByChat(chatJid, async () => {
+        enqueueByChat(remoteJid, async () => {
           await dispatchIncomingMessage({
             sock,
             msg,

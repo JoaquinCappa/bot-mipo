@@ -8,10 +8,17 @@ import { requireAdminAuth } from './middlewares/auth.middleware.js';
 import { jugadoresRouter } from '../modules/jugadores/jugadores.routes.js';
 import { partidosRouter } from '../modules/partidos/partidos.routes.js';
 import { inscripcionesRouter } from '../modules/inscripciones/inscripciones.routes.js';
-import { getBotStatus } from '../bot/client.js';
 import {
+  getBotStatus,
+  getDebugEvents,
+  refreshGroupsFromWhatsApp,
+} from '../bot/client.js';
+import { getRecentChatContext } from '../bot/context/chat-context.js';
+import {
+  getActiveGroupJid,
   listEscalacionesHumanas,
   resolveEscalacionHumana,
+  setActiveGroupJid,
   setStoredGeminiApiKey,
 } from '../bot/postgres-auth-state.js';
 
@@ -67,6 +74,49 @@ export function createApp() {
     try {
       await resolveEscalacionHumana(req.params.id);
       res.json({ data: { ok: true } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/bot/groups', async (_req, res, next) => {
+    try {
+      const groups = await refreshGroupsFromWhatsApp();
+      const activeGroupJid = env.GRUPO_PERMITIDO_JID || (await getActiveGroupJid());
+      res.json({ data: { activeGroupJid, groups } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/bot/active-group', async (req, res, next) => {
+    try {
+      const groupJid = typeof req.body?.groupJid === 'string' ? req.body.groupJid.trim() : '';
+      if (!groupJid.endsWith('@g.us')) {
+        res.status(400).json({ error: 'JID de grupo inválido' });
+        return;
+      }
+      await setActiveGroupJid(groupJid);
+      res.json({ data: await getBotStatus() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/bot/debug', async (_req, res, next) => {
+    try {
+      const activeGroupJid = env.GRUPO_PERMITIDO_JID || (await getActiveGroupJid());
+      const groupContext = activeGroupJid
+        ? await getRecentChatContext(activeGroupJid, 30)
+        : [];
+      res.json({
+        data: {
+          status: await getBotStatus(),
+          activeGroupJid,
+          events: getDebugEvents(),
+          groupContext,
+        },
+      });
     } catch (err) {
       next(err);
     }

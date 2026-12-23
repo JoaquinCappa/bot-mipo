@@ -21,6 +21,11 @@ import {
   recordChatMessage,
 } from './context/chat-context.js';
 import {
+  registerLidMapping,
+  resolveKnownName,
+  resolvePhoneFromLid,
+} from './lid-resolver.js';
+import {
   getActiveGroupJid,
   setActiveGroupJid,
 } from './postgres-auth-state.js';
@@ -47,7 +52,7 @@ const VOY_ALIASES = new Set(['!voy', '!juego', '!anotame', '!estoy']);
 const BAJA_ALIASES = new Set(['!baja', '!mebajo', '!novoy']);
 const AYUDA_ALIASES = new Set(['!ayuda', '!comandos', '!menu', '!info', '!como']);
 
-function extraerTextoMensaje(msg: WAMessage): string {
+export function extraerTextoMensaje(msg: WAMessage): string {
   const content = extractMessageContent(msg.message);
   if (!content) return '';
 
@@ -87,7 +92,7 @@ function esMensajeAutomatizadoDelBot(texto: string): boolean {
   );
 }
 
-function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
+export function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
   isGroup: boolean;
   remoteJid: string;
   senderJid: string;
@@ -116,6 +121,8 @@ function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
     (typeof keyExtra.senderPn === 'string' && keyExtra.senderPn) ||
     null;
 
+  const whatsappLid = normalizarLid(rawSender) || normalizarLid(remoteJid);
+
   let telefono: string | null = null;
   if (rawSender && esJidTelefono(rawSender)) {
     telefono = normalizarTelefono(rawSender);
@@ -125,7 +132,12 @@ function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
     telefono = ownPhone;
   }
 
-  const whatsappLid = normalizarLid(rawSender) || normalizarLid(remoteJid);
+  // Si conocemos el mapeo @lid <-> teléfono real desde groupMetadata/contacts, resolverlo
+  if (whatsappLid && telefono) {
+    registerLidMapping(whatsappLid, telefono);
+  } else if (!telefono && whatsappLid) {
+    telefono = resolvePhoneFromLid(whatsappLid);
+  }
 
   const privateReplyJid = telefono
     ? telefonoToJid(telefono)
@@ -187,13 +199,18 @@ export async function dispatchIncomingMessage(params: {
         identidad.telefono === normalizarTelefono(env.ADMIN_NOTIFY_PHONE)
     );
 
+  const pushNameResuelto =
+    msg.pushName?.trim() ||
+    resolveKnownName(identidad.telefono, identidad.whatsappLid) ||
+    null;
+
   // Registrar el grupo activo y guardar el mensaje en la memoria de contexto
   if (identidad.isGroup) {
     await setActiveGroupJid(identidad.remoteJid);
     if (texto) {
       await recordChatMessage(identidad.remoteJid, {
         senderName:
-          msg.pushName?.trim() ||
+          pushNameResuelto ||
           identidad.telefono ||
           (msg.key.fromMe ? 'Mi Potrero' : 'Jugador'),
         telefono: identidad.telefono,
@@ -208,7 +225,7 @@ export async function dispatchIncomingMessage(params: {
     await recordChatMessage(dmKey, {
       senderName: enviadoPorAdminEnPrivado
         ? 'Mi Potrero (Admin humano)'
-        : msg.pushName?.trim() || identidad.telefono || 'Jugador',
+        : pushNameResuelto || identidad.telefono || 'Jugador',
       telefono: identidad.telefono,
       isFromBot: false,
       isFromAdmin: enviadoPorAdminEnPrivado,

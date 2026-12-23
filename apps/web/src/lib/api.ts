@@ -61,6 +61,34 @@ export const api = {
     apiFetch<{ ok: boolean }>(`bot/escalations/${id}`, {
       method: 'DELETE',
     }),
+  getBotGroups: () =>
+    apiFetch<{
+      activeGroupJid: string | null;
+      groups: Array<{ id: string; subject: string; size: number }>;
+    }>('bot/groups'),
+  setBotActiveGroup: (groupJid: string) =>
+    apiFetch<BotStatusDTO>('bot/active-group', {
+      method: 'POST',
+      body: JSON.stringify({ groupJid }),
+    }),
+  getBotDebug: () =>
+    apiFetch<{
+      activeGroupJid: string | null;
+      events: Array<{
+        at: string;
+        event: string;
+        remoteJid?: string;
+        fromMe?: boolean;
+        textPreview?: string;
+        note?: string;
+      }>;
+      groupContext: Array<{
+        senderName: string;
+        isFromBot: boolean;
+        text: string;
+        timestampIso: string;
+      }>;
+    }>('bot/debug'),
 
   listarPartidos: () => apiFetch<PartidoDTO[]>('partidos'),
   obtenerPartido: (id: string) => apiFetch<PartidoDetalleDTO>(`partidos/${id}`),
