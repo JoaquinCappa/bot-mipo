@@ -114,6 +114,14 @@ export const api = {
         body: JSON.stringify(input),
       }
     ),
+  importarLista: (partidoId: string, texto: string) =>
+    apiFetch<{ cargados: number; partido: PartidoDetalleDTO }>(
+      `partidos/${partidoId}/importar-lista`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ texto }),
+      }
+    ),
 
   revisarPago: (inscripcionId: string, input: ReviewPagoInput) =>
     apiFetch<InscripcionDTO>(`inscripciones/${inscripcionId}/pago`, {

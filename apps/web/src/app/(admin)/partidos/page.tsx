@@ -39,8 +39,27 @@ export default function PartidosDashboardPage() {
   const [modalComprobante, setModalComprobante] =
     useState<InscripcionDTO | null>(null);
   const [modalNuevoOpen, setModalNuevoOpen] = useState(false);
+  const [modalImportarOpen, setModalImportarOpen] = useState(false);
+  const [textoImportar, setTextoImportar] = useState('');
+  const [importando, setImportando] = useState(false);
   const [listaCopiada, setListaCopiada] = useState(false);
   const [escalaciones, setEscalaciones] = useState<EscalacionDTO[]>([]);
+
+  async function handleImportarLista(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedId || !textoImportar.trim()) return;
+    setImportando(true);
+    try {
+      await api.importarLista(selectedId, textoImportar);
+      setTextoImportar('');
+      setModalImportarOpen(false);
+      await cargarListadoYDetalle(selectedId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Error importando lista');
+    } finally {
+      setImportando(false);
+    }
+  }
 
   function handleCopiarListaWhatsApp() {
     if (!detalle) return;
@@ -380,6 +399,16 @@ export default function PartidosDashboardPage() {
             {(detalle.estado === 'abierto' || detalle.estado === 'completo') && (
               <button
                 type="button"
+                onClick={() => setModalImportarOpen(true)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold px-3.5 py-2 text-xs transition-colors"
+              >
+                Pegar lista del grupo
+              </button>
+            )}
+
+            {(detalle.estado === 'abierto' || detalle.estado === 'completo') && (
+              <button
+                type="button"
                 onClick={handleFinalizarPartido}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-3.5 py-2 text-xs transition-colors"
               >
@@ -450,6 +479,46 @@ export default function PartidosDashboardPage() {
         onClose={() => setModalNuevoOpen(false)}
         onCreate={handleCrearPartido}
       />
+
+      {modalImportarOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleImportarLista}
+            className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 space-y-4"
+          >
+            <h3 className="font-bold text-slate-900 text-base">
+              Pegar lista del grupo para cargar jugadores
+            </h3>
+            <p className="text-xs text-slate-600">
+              Pegá acá la lista de WhatsApp (ej: 1. Joaco, 2. Mati...) o un nombre por línea para cargar de golpe a los que ya estaban anotados antes de conectar el bot:
+            </p>
+            <textarea
+              required
+              rows={8}
+              value={textoImportar}
+              onChange={(e) => setTextoImportar(e.target.value)}
+              placeholder={"1. Joaco\n2. Mati\n3. Lucas"}
+              className="w-full rounded-xl border border-slate-300 p-3 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setModalImportarOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-100"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={importando}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white"
+              >
+                {importando ? 'Cargando...' : 'Cargar jugadores'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

@@ -56,12 +56,25 @@ export function extraerTextoMensaje(msg: WAMessage): string {
   const content = extractMessageContent(msg.message);
   if (!content) return '';
 
+  const edited = content.protocolMessage?.editedMessage;
+  if (edited) {
+    return (
+      edited.conversation ||
+      edited.extendedTextMessage?.text ||
+      edited.imageMessage?.caption ||
+      edited.documentMessage?.caption ||
+      ''
+    ).trim();
+  }
+
   return (
     content.conversation ||
     content.extendedTextMessage?.text ||
     content.imageMessage?.caption ||
     content.documentMessage?.caption ||
     content.documentWithCaptionMessage?.message?.documentMessage?.caption ||
+    content.associatedChildMessage?.message?.conversation ||
+    content.associatedChildMessage?.message?.extendedTextMessage?.text ||
     ''
   ).trim();
 }
@@ -204,9 +217,12 @@ export async function dispatchIncomingMessage(params: {
     resolveKnownName(identidad.telefono, identidad.whatsappLid) ||
     null;
 
-  // Registrar el grupo activo y guardar el mensaje en la memoria de contexto
+  // Registrar el grupo activo solo si todavía no hay uno fijado, y guardar el mensaje en la memoria de contexto
   if (identidad.isGroup) {
-    await setActiveGroupJid(identidad.remoteJid);
+    const yaHayGrupo = await getActiveGroupJid();
+    if (!yaHayGrupo) {
+      await setActiveGroupJid(identidad.remoteJid);
+    }
     if (texto) {
       await recordChatMessage(identidad.remoteJid, {
         senderName:

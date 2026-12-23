@@ -56,6 +56,7 @@ export interface DebugBotEvent {
   participant?: string;
   stubType?: number | null;
   hasMessage?: boolean;
+  msgKeys?: string;
   textPreview?: string;
   note?: string;
 }
@@ -457,6 +458,7 @@ export async function startWhatsAppBot(): Promise<void> {
       for (const msg of messages) {
         const remoteJid = msg.key?.remoteJid;
         const txt = msg.message ? extraerTextoMensaje(msg) : '';
+        const msgKeys = msg.message ? Object.keys(msg.message).join(',') : '';
 
         pushDebugEvent({
           event: 'messages.upsert',
@@ -466,6 +468,7 @@ export async function startWhatsAppBot(): Promise<void> {
           participant: msg.key?.participant ?? undefined,
           stubType: msg.messageStubType ?? null,
           hasMessage: Boolean(msg.message),
+          msgKeys,
           textPreview: txt.slice(0, 80),
         });
 
