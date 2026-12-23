@@ -89,6 +89,114 @@ export async function getActiveGroupJid(): Promise<string | null> {
   }
 }
 
+const GEMINI_KEY_STORE = 'sys:gemini_api_key';
+const ESCALATIONS_KEY = 'sys:human_escalations';
+
+let cachedGeminiKey: string | null | undefined = undefined;
+
+export async function getEffectiveGeminiApiKey(
+  envFallback: string | null
+): Promise<string | null> {
+  if (cachedGeminiKey !== undefined) {
+    return cachedGeminiKey || envFallback;
+  }
+  try {
+    await ensureAuthKvTable();
+    const rows = await prisma.$queryRaw<Array<{ value: string }>>`
+      SELECT value FROM _sys_kv_store WHERE key = ${GEMINI_KEY_STORE} LIMIT 1
+    `;
+    cachedGeminiKey = rows[0]?.value?.trim() || null;
+  } catch {
+    cachedGeminiKey = null;
+  }
+  return cachedGeminiKey || envFallback;
+}
+
+export async function setStoredGeminiApiKey(apiKey: string): Promise<void> {
+  const clean = apiKey.trim();
+  await ensureAuthKvTable();
+  if (!clean) {
+    await prisma.$executeRaw`DELETE FROM _sys_kv_store WHERE key = ${GEMINI_KEY_STORE}`;
+    cachedGeminiKey = null;
+    return;
+  }
+  await prisma.$executeRaw`
+    INSERT INTO _sys_kv_store (key, value, updated_at)
+    VALUES (${GEMINI_KEY_STORE}, ${clean}, NOW())
+    ON CONFLICT (key) DO UPDATE
+      SET value = EXCLUDED.value,
+          updated_at = NOW()
+  `;
+  cachedGeminiKey = clean;
+}
+
+export interface StoredEscalacion {
+  id: string;
+  telefono: string;
+  nombre: string;
+  motivo: string;
+  ultimoMensaje: string;
+  createdAt: string;
+}
+
+export async function listEscalacionesHumanas(): Promise<StoredEscalacion[]> {
+  try {
+    await ensureAuthKvTable();
+    const rows = await prisma.$queryRaw<Array<{ value: string }>>`
+      SELECT value FROM _sys_kv_store WHERE key = ${ESCALATIONS_KEY} LIMIT 1
+    `;
+    if (!rows[0]?.value) return [];
+    const parsed = JSON.parse(rows[0].value);
+    return Array.isArray(parsed) ? (parsed as StoredEscalacion[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function addEscalacionHumana(params: {
+  telefono: string;
+  nombre: string;
+  motivo: string;
+  ultimoMensaje: string;
+}): Promise<StoredEscalacion> {
+  const actuales = await listEscalacionesHumanas();
+  const nueva: StoredEscalacion = {
+    id: `esc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    telefono: params.telefono,
+    nombre: params.nombre,
+    motivo: params.motivo,
+    ultimoMensaje: params.ultimoMensaje,
+    createdAt: new Date().toISOString(),
+  };
+
+  // Evitar duplicados seguidos del mismo teléfono reemplazando o agregando arriba (máx 30)
+  const filtradas = actuales.filter((e) => e.telefono !== params.telefono);
+  const nuevaLista = [nueva, ...filtradas].slice(0, 30);
+  const json = JSON.stringify(nuevaLista);
+
+  await prisma.$executeRaw`
+    INSERT INTO _sys_kv_store (key, value, updated_at)
+    VALUES (${ESCALATIONS_KEY}, ${json}, NOW())
+    ON CONFLICT (key) DO UPDATE
+      SET value = EXCLUDED.value,
+          updated_at = NOW()
+  `;
+  return nueva;
+}
+
+export async function resolveEscalacionHumana(id: string): Promise<void> {
+  const actuales = await listEscalacionesHumanas();
+  const restantes = actuales.filter((e) => e.id !== id);
+  const json = JSON.stringify(restantes);
+  await prisma.$executeRaw`
+    INSERT INTO _sys_kv_store (key, value, updated_at)
+    VALUES (${ESCALATIONS_KEY}, ${json}, NOW())
+    ON CONFLICT (key) DO UPDATE
+      SET value = EXCLUDED.value,
+          updated_at = NOW()
+  `;
+}
+
 async function importLocalAuthFolderIfPresent(localFolder: string): Promise<void> {
   try {
     const files = await fs.readdir(localFolder);

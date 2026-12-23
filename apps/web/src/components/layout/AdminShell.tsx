@@ -4,10 +4,12 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
+  Bot,
   CalendarDays,
   LogOut,
   QrCode,
   Smartphone,
+  Sparkles,
   Trophy,
   Users,
   Wifi,
@@ -23,6 +25,22 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const [botStatus, setBotStatus] = useState<BotStatusDTO | null>(null);
   const [botError, setBotError] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
+  const [showAiModal, setShowAiModal] = useState(false);
+  const [aiKeyInput, setAiKeyInput] = useState('');
+  const [savingAiKey, setSavingAiKey] = useState(false);
+
+  async function handleSaveAiKey(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingAiKey(true);
+    try {
+      const updated = await api.setFulbiAiKey(aiKeyInput.trim());
+      setBotStatus(updated);
+      setAiKeyInput('');
+      setShowAiModal(false);
+    } finally {
+      setSavingAiKey(false);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -111,7 +129,10 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
         <div className="p-3 border-t border-emerald-900/60 space-y-2.5">
           <div className="rounded-xl bg-emerald-900/40 border border-emerald-800/60 p-3 text-xs space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-emerald-200/80 font-medium">Bot WhatsApp</span>
+              <span className="text-emerald-200/80 font-medium flex items-center gap-1">
+                <Bot className="h-3.5 w-3.5 text-emerald-300" />
+                {botStatus?.botName || 'Fulbi'}
+              </span>
               {botError ? (
                 <span className="inline-flex items-center gap-1 text-rose-300 font-semibold">
                   <WifiOff className="h-3.5 w-3.5" /> API Offline
@@ -143,6 +164,19 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
                 Alias: <span className="font-mono text-emerald-200">{botStatus.aliasPago}</span>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShowAiModal(true)}
+              className={`w-full mt-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 px-2.5 text-xs font-semibold transition-colors ${
+                botStatus?.aiConfigured
+                  ? 'bg-emerald-800/80 hover:bg-emerald-800 text-emerald-200 border border-emerald-700'
+                  : 'bg-indigo-500 hover:bg-indigo-400 text-white'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {botStatus?.aiConfigured ? 'IA de Fulbi activa (Editar)' : 'Activar IA de Fulbi (Gratis)'}
+            </button>
 
             {botStatus?.state === 'qr_ready' && botStatus.qrDataUrl && (
               <button
@@ -204,6 +238,75 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
               El código se actualiza automáticamente si expira.
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Modal de configuración de IA de Fulbi (Gemini Gratis) */}
+      {showAiModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveAiKey}
+            className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                <Sparkles className="h-5 w-5 text-indigo-600" />
+                Cerebro IA de Fulbi (Gemini Gratis)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAiModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="text-xs text-slate-600 space-y-2">
+              <p>
+                Con una API Key gratuita de Google AI Studio, <b>Fulbi</b> responde con IA real conectada a tu base de datos y deriva a ustedes lo que no pueda resolver.
+              </p>
+              <p>
+                1. Entrá gratis a{' '}
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-indigo-600 font-semibold underline"
+                >
+                  aistudio.google.com/apikey
+                </a>{' '}
+                → <b>Create API Key</b>.
+              </p>
+              <p>2. Pegá la clave acá abajo (queda guardada en tu base de Neon):</p>
+            </div>
+
+            <input
+              type="password"
+              required
+              value={aiKeyInput}
+              onChange={(e) => setAiKeyInput(e.target.value)}
+              placeholder="AIzaSy..."
+              className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAiModal(false)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-100"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={savingAiKey}
+                className="px-5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white shadow-sm"
+              >
+                {savingAiKey ? 'Guardando...' : 'Activar Fulbi IA'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

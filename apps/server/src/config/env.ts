@@ -25,6 +25,10 @@ export const env = {
   TITULAR_CUENTA: process.env.TITULAR_CUENTA || 'Mi Potrero Fútbol',
   HORAS_LIMITE_BAJA: Number(process.env.HORAS_LIMITE_BAJA || 24),
 
+  BOT_NAME: process.env.BOT_NAME || 'Fulbi',
+  GEMINI_API_KEY: (process.env.GEMINI_API_KEY || '').trim() || null,
+  GEMINI_MODEL: (process.env.GEMINI_MODEL || '').trim() || 'gemini-3.8-flash',
+
   WHATSAPP_ENABLED: process.env.WHATSAPP_ENABLED !== 'false',
   GRUPO_PERMITIDO_JID: (process.env.GRUPO_PERMITIDO_JID || '').trim() || null,
   ADMIN_NOTIFY_PHONE: (process.env.ADMIN_NOTIFY_PHONE || '').trim() || null,

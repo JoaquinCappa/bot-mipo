@@ -10,8 +10,13 @@ import {
   darDeBajaInscripcion,
   inscribirJugador,
 } from '../../modules/inscripciones/inscripciones.service.js';
+import { notifyAdminWhatsApp } from '../../modules/notifications/whatsapp.notifier.js';
 import { formatearFechaHoraAR, formatearMonedaARS } from '../../utils/phone.js';
-import { getActiveGroupJid } from '../postgres-auth-state.js';
+import { responderConFulbiGemini } from '../ai/fulbi.agent.js';
+import {
+  addEscalacionHumana,
+  getActiveGroupJid,
+} from '../postgres-auth-state.js';
 import { formatearMensajePartido } from '../templates/messages.js';
 
 type AwaitingStep =
@@ -118,6 +123,16 @@ export async function handleConversacionPrivadaInteligente(params: {
   pushName: string | null;
   userKey: string;
 }): Promise<RespuestaConversacionalPrivada> {
+  // 0. Intentar responder primero con Fulbi IA (Gemini 3.8 Flash con herramientas reales conectadas a PostgreSQL)
+  try {
+    const respuestaIa = await responderConFulbiGemini(params);
+    if (respuestaIa) {
+      return respuestaIa;
+    }
+  } catch (err) {
+    console.error('[Fulbi Gemini] Error invocando IA, usando motor de respaldo:', err);
+  }
+
   const raw = params.texto.trim();
   const n = normText(raw);
   const senaStr = formatearMonedaARS(env.MONTO_SENA);
@@ -598,12 +613,38 @@ export async function handleConversacionPrivadaInteligente(params: {
   }
 
   // =========================================================================
-  // 3. SALUDO O CONSULTA ABIERTA ("hola", "buenas", "qué onda", etc.) — CONTEXTUAL A LA DB
+  // 3. SALUDO O DERIVACIÓN A HUMANOS SI ES UNA CONSULTA FUERA DE ALCANCE
   // =========================================================================
 
+  const esSaludoSimple =
+    /^(?:hola+|buenas+|buen\s+dia|buenas\s+tardes|buenas\s+noches|que\s+onda|que\s+tal|como\s+va|todo\s+bien|che|hola\s+fulbi|fulbi|partido|info|futbol)[\s!?.]*$/.test(
+      n
+    );
+
+  // Si en modo respaldo (sin API key de Gemini aún) el jugador hace una pregunta específica que no pudimos entender arriba,
+  // Fulbi la deriva a los organizadores humanos en vez de repetir un menú fijo.
+  if (!esSaludoSimple && raw.length > 4) {
+    const nombreEsc = nombreConocido || params.telefono || 'Jugador';
+    const telEsc = params.telefono || params.whatsappLid || 'WhatsApp';
+    await addEscalacionHumana({
+      telefono: telEsc,
+      nombre: nombreEsc,
+      motivo: 'Consulta fuera de comandos automáticos',
+      ultimoMensaje: raw,
+    });
+    await notifyAdminWhatsApp(
+      `🙋‍♂️ *${env.BOT_NAME} derivó una consulta*\n• Jugador: *${nombreEsc}* (${telEsc})\n• Mensaje: _"${raw}"_`
+    );
+    return {
+      mensajesPrivados: [
+        `Che, soy *${env.BOT_NAME}* ⚽. Ahí le paso tu mensaje a los chicos de *Mi Potrero* para hablarlo con ellos y ya te vamos a contestar por acá 🙌.`,
+      ],
+    };
+  }
+
   const saludoPersonal = nombreConocido
-    ? `👋 ¡Hola *${nombreConocido}*! ¿Cómo va?`
-    : '👋 ¡Hola! ¿Cómo estás? Soy el bot de *Mi Potrero* ⚽.';
+    ? `👋 ¡Hola *${nombreConocido}*! Soy *${env.BOT_NAME}*, el bot de *Mi Potrero* ⚽.`
+    : `👋 ¡Hola! ¿Cómo estás? Soy *${env.BOT_NAME}*, el bot de *Mi Potrero* ⚽.`;
 
   if (!partido) {
     const totalHistoricos = await prisma.partido.count();

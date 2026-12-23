@@ -14,6 +14,7 @@
     "db:seed": "tsx prisma/seed.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "@mi-potrero/shared": "*",
     "@prisma/client": "^6.5.0",
     "@whiskeysockets/baileys": "^6.7.16",

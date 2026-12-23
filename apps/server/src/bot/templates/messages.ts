@@ -18,7 +18,7 @@ export function formatearMensajeAyuda(): string {
   const senaStr = formatearMonedaARS(env.MONTO_SENA);
 
   return [
-    `⚽ *¡Bienvenido a Mi Potrero!*`,
+    `⚽ *¡Hola! Soy ${env.BOT_NAME}, el bot de Mi Potrero.*`,
     `Anotarte a jugar es súper fácil (como siempre en el grupo):`,
     '',
     `1️⃣ *Copiá la lista del grupo, poné tu nombre en un número libre y enviala*`,
@@ -109,8 +109,8 @@ export function formatearAsistentePrivado(params: {
 }): string {
   const senaStr = formatearMonedaARS(env.MONTO_SENA);
   const saludo = params.nombreJugador
-    ? `👋 ¡Hola *${params.nombreJugador}*!`
-    : '👋 ¡Hola! Soy el asistente de *Mi Potrero* ⚽.';
+    ? `👋 ¡Hola *${params.nombreJugador}*! Soy *${env.BOT_NAME}* de *Mi Potrero* ⚽.`
+    : `👋 ¡Hola! Soy *${env.BOT_NAME}*, el asistente de *Mi Potrero* ⚽.`;
 
   if (!params.partido) {
     return [

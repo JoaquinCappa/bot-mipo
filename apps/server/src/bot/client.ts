@@ -14,6 +14,7 @@ import { registerWhatsAppSender } from '../modules/notifications/whatsapp.notifi
 import { normalizarTelefono } from '../utils/phone.js';
 import {
   clearPostgresAuthState,
+  getEffectiveGeminiApiKey,
   usePostgresAuthState,
 } from './postgres-auth-state.js';
 import { dispatchIncomingMessage } from './router.js';
@@ -37,7 +38,8 @@ const botState: {
   lastError: null,
 };
 
-export function getBotStatus(): BotStatusDTO {
+export async function getBotStatus(): Promise<BotStatusDTO> {
+  const geminiKey = await getEffectiveGeminiApiKey(env.GEMINI_API_KEY);
   return {
     enabled: env.WHATSAPP_ENABLED,
     connected: botState.state === 'connected',
@@ -47,6 +49,9 @@ export function getBotStatus(): BotStatusDTO {
     grupoPermitidoJid: env.GRUPO_PERMITIDO_JID,
     aliasPago: env.ALIAS_PAGO,
     lastError: botState.lastError,
+    botName: env.BOT_NAME,
+    aiConfigured: Boolean(geminiKey),
+    aiModel: env.GEMINI_MODEL,
   };
 }
 

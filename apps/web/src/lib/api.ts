@@ -1,6 +1,7 @@
 import type {
   BotStatusDTO,
   CreatePartidoInput,
+  EscalacionDTO,
   EtiquetaJugador,
   FormatoJuego,
   InscribirManualInput,
@@ -50,6 +51,16 @@ export function resolveComprobanteProxyUrl(comprobanteUrl: string | null): strin
 
 export const api = {
   getBotStatus: () => apiFetch<BotStatusDTO>('bot/status'),
+  setFulbiAiKey: (apiKey: string) =>
+    apiFetch<BotStatusDTO>('bot/ai-key', {
+      method: 'POST',
+      body: JSON.stringify({ apiKey }),
+    }),
+  listarEscalaciones: () => apiFetch<EscalacionDTO[]>('bot/escalations'),
+  resolverEscalacion: (id: string) =>
+    apiFetch<{ ok: boolean }>(`bot/escalations/${id}`, {
+      method: 'DELETE',
+    }),
 
   listarPartidos: () => apiFetch<PartidoDTO[]>('partidos'),
   obtenerPartido: (id: string) => apiFetch<PartidoDetalleDTO>(`partidos/${id}`),

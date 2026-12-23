@@ -2,21 +2,28 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BellRing,
   CalendarPlus,
   Check,
   CheckCircle2,
   Copy,
   MapPin,
+  MessageCircle,
   RefreshCw,
 } from 'lucide-react';
 import type {
   CreatePartidoInput,
+  EscalacionDTO,
   InscripcionDTO,
   PartidoDTO,
   PartidoDetalleDTO,
 } from '@mi-potrero/shared';
 import { api } from '@/lib/api';
-import { formatARS, formatFechaHora } from '@/lib/format';
+import {
+  buildWhatsAppLink,
+  formatARS,
+  formatFechaHora,
+} from '@/lib/format';
 import { PartidoKpiCards } from '@/components/partidos/PartidoKpiCards';
 import { InscriptosTable } from '@/components/partidos/InscriptosTable';
 import { ComprobanteModal } from '@/components/partidos/ComprobanteModal';
@@ -33,6 +40,7 @@ export default function PartidosDashboardPage() {
     useState<InscripcionDTO | null>(null);
   const [modalNuevoOpen, setModalNuevoOpen] = useState(false);
   const [listaCopiada, setListaCopiada] = useState(false);
+  const [escalaciones, setEscalaciones] = useState<EscalacionDTO[]>([]);
 
   function handleCopiarListaWhatsApp() {
     if (!detalle) return;
@@ -72,8 +80,12 @@ export default function PartidosDashboardPage() {
     async (preferId?: string | null) => {
       try {
         setError(null);
-        const lista = await api.listarPartidos();
+        const [lista, escList] = await Promise.all([
+          api.listarPartidos(),
+          api.listarEscalaciones().catch(() => [] as EscalacionDTO[]),
+        ]);
         setPartidos(lista);
+        setEscalaciones(escList);
 
         if (lista.length === 0) {
           setSelectedId(null);
@@ -173,6 +185,11 @@ export default function PartidosDashboardPage() {
     await cargarListadoYDetalle(creado.id);
   }
 
+  async function handleResolverEscalacion(id: string) {
+    await api.resolverEscalacion(id);
+    setEscalaciones((prev) => prev.filter((e) => e.id !== id));
+  }
+
   async function handleEditarCostoTurno() {
     if (!detalle) return;
     const raw = window.prompt(
@@ -246,6 +263,57 @@ export default function PartidosDashboardPage() {
       {error && (
         <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-medium text-rose-700">
           {error}
+        </div>
+      )}
+
+      {/* Alertas de conversaciones que Fulbi derivó a los organizadores */}
+      {escalaciones.length > 0 && (
+        <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 shadow-sm space-y-2.5">
+          <div className="flex items-center gap-2 text-amber-900 font-bold text-sm">
+            <BellRing className="h-4 w-4 text-amber-600" />
+            Fulbi derivó {escalaciones.length}{' '}
+            {escalaciones.length === 1 ? 'consulta' : 'consultas'} para responder nosotros:
+          </div>
+          <div className="divide-y divide-amber-200/70 text-xs">
+            {escalaciones.map((esc) => {
+              const waUrl = buildWhatsAppLink(esc.telefono);
+              return (
+                <div
+                  key={esc.id}
+                  className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div>
+                    <span className="font-bold text-slate-900">{esc.nombre}</span>{' '}
+                    <span className="text-slate-500">({esc.telefono})</span> —{' '}
+                    <span className="font-medium text-amber-900">{esc.motivo}</span>
+                    <div className="text-slate-600 italic mt-0.5">
+                      &ldquo;{esc.ultimoMensaje}&rdquo;
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {waUrl && (
+                      <a
+                        href={waUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3 py-1.5"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        Responder en WhatsApp
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleResolverEscalacion(esc.id)}
+                      className="rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold px-3 py-1.5"
+                    >
+                      Ya le contestamos
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 

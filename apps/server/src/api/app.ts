@@ -9,6 +9,11 @@ import { jugadoresRouter } from '../modules/jugadores/jugadores.routes.js';
 import { partidosRouter } from '../modules/partidos/partidos.routes.js';
 import { inscripcionesRouter } from '../modules/inscripciones/inscripciones.routes.js';
 import { getBotStatus } from '../bot/client.js';
+import {
+  listEscalacionesHumanas,
+  resolveEscalacionHumana,
+  setStoredGeminiApiKey,
+} from '../bot/postgres-auth-state.js';
 
 export function createApp() {
   const app = express();
@@ -31,8 +36,40 @@ export function createApp() {
 
   // Todas las rutas operativas del panel requieren autenticación admin
   app.use('/api/bot', requireAdminAuth);
-  app.get('/api/bot/status', (_req, res) => {
-    res.json({ data: getBotStatus() });
+  app.get('/api/bot/status', async (_req, res, next) => {
+    try {
+      res.json({ data: await getBotStatus() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/bot/ai-key', async (req, res, next) => {
+    try {
+      const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : '';
+      await setStoredGeminiApiKey(apiKey);
+      res.json({ data: await getBotStatus() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/bot/escalations', async (_req, res, next) => {
+    try {
+      const escalations = await listEscalacionesHumanas();
+      res.json({ data: escalations });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/bot/escalations/:id', async (req, res, next) => {
+    try {
+      await resolveEscalacionHumana(req.params.id);
+      res.json({ data: { ok: true } });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.use('/api/partidos', requireAdminAuth, partidosRouter);

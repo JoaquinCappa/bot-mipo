@@ -113,6 +113,15 @@ export interface PartidoDetalleDTO extends PartidoDTO {
   bajas: InscripcionDTO[];
 }
 
+export interface EscalacionDTO {
+  id: string;
+  telefono: string;
+  nombre: string;
+  motivo: string;
+  ultimoMensaje: string;
+  createdAt: string;
+}
+
 export interface BotStatusDTO {
   enabled: boolean;
   connected: boolean;
@@ -122,4 +131,7 @@ export interface BotStatusDTO {
   grupoPermitidoJid: string | null;
   aliasPago: string;
   lastError: string | null;
+  botName?: string;
+  aiConfigured?: boolean;
+  aiModel?: string;
 }
