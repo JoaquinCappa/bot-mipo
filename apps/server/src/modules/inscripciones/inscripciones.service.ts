@@ -39,7 +39,7 @@ export async function inscribirJugador(params: {
     if (!targetPartidoId) {
       const activo = await tx.partido.findFirst({
         where: { estado: { in: ['abierto', 'completo'] } },
-        orderBy: { fecha_hora: 'asc' },
+        orderBy: { created_at: 'desc' },
         select: { id: true },
       });
 
@@ -230,7 +230,7 @@ export async function darDeBajaInscripcion(params: {
 
       const partidoActivo = await tx.partido.findFirst({
         where: { estado: { in: ['abierto', 'completo'] } },
-        orderBy: { fecha_hora: 'asc' },
+        orderBy: { created_at: 'desc' },
       });
 
       if (!partidoActivo) {

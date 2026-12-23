@@ -76,7 +76,7 @@ export async function handleComprobantePrivado(params: {
       },
     },
     include: { partido: true },
-    orderBy: { partido: { fecha_hora: 'asc' } },
+    orderBy: { partido: { created_at: 'desc' } },
   });
 
   if (!inscripcionActiva) {

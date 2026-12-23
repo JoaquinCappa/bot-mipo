@@ -112,36 +112,52 @@ export function formatearAsistentePrivado(params: {
     ? `👋 ¡Hola *${params.nombreJugador}*!`
     : '👋 ¡Hola! Soy el asistente de *Mi Potrero* ⚽.';
 
-  if (params.partido && params.estadoPagoJugador === 'pendiente') {
+  if (!params.partido) {
     return [
       saludo,
-      `Ya figurás en la lista para *${params.partido.cancha}* (${formatearFechaHoraAR(new Date(params.partido.fecha_hora))}), solo resta tu seña.`,
+      '📭 En este momento no hay ningún partido abierto cargado.',
+      'Apenas armemos el próximo turno en el grupo te va a saltar acá toda la info y la lista para anotarte.',
+    ].join('\n');
+  }
+
+  if (params.estadoPagoJugador === 'pendiente') {
+    return [
+      saludo,
+      `Ya estás anotado en la lista para *${params.partido.cancha}* (${formatearFechaHoraAR(new Date(params.partido.fecha_hora))}), solo resta tu seña.`,
       '',
       `👉 *Para confirmar tu lugar:*`,
       `1️⃣ Transferí *${senaStr}* al alias *${env.ALIAS_PAGO}*`,
       `2️⃣ Mandame por acá la *foto o PDF del comprobante*.`,
       '',
-      `_También podés escribir *!partido* para ver la lista o *!baja* para liberar tu lugar._`,
+      formatearMensajePartido(params.partido),
     ].join('\n');
   }
 
-  if (params.partido && params.estadoPagoJugador === 'por_revisar') {
+  if (params.estadoPagoJugador === 'por_revisar') {
     return [
       saludo,
       `🧾 Ya recibimos tu comprobante de seña para *${params.partido.cancha}*. Está *en revisión* y te confirmo por acá apenas lo valide el admin.`,
       '',
-      `_Escribí *!partido* si querés ver la lista actualizada._`,
+      formatearMensajePartido(params.partido),
     ].join('\n');
   }
 
-  if (params.partido && params.estadoPagoJugador === 'pagado') {
+  if (params.estadoPagoJugador === 'pagado') {
     return [
       saludo,
       `✅ Tu lugar para *${params.partido.cancha}* (${formatearFechaHoraAR(new Date(params.partido.fecha_hora))}) ya está *señado y confirmado*.`,
       '',
-      `_Comandos útiles: *!partido* (ver lista) | *!baja* (liberar cupo)_`,
+      formatearMensajePartido(params.partido),
     ].join('\n');
   }
 
-  return formatearMensajeAyuda();
+  // Jugador aún no anotado que pregunta por privado: mostrar directo el partido activo y cómo sumarse
+  return [
+    saludo,
+    'Este es el próximo partido abierto:',
+    '',
+    formatearMensajePartido(params.partido),
+    '',
+    `👉 *Escribí "voy" acá mismo* (o anotate en el grupo) para sumarte a la lista y te paso el alias para la seña de ${senaStr}.`,
+  ].join('\n');
 }

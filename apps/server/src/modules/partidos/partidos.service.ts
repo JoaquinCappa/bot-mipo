@@ -136,7 +136,7 @@ export async function obtenerPartidoActivoDetalle(): Promise<PartidoDetalleDTO |
     where: {
       estado: { in: ['abierto', 'completo'] },
     },
-    orderBy: { fecha_hora: 'asc' },
+    orderBy: { created_at: 'desc' },
     include: {
       inscripciones: {
         include: { jugador: true },

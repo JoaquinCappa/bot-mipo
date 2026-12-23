@@ -173,6 +173,26 @@ export default function PartidosDashboardPage() {
     await cargarListadoYDetalle(creado.id);
   }
 
+  async function handleEditarCostoTurno() {
+    if (!detalle) return;
+    const raw = window.prompt(
+      'Ingresá el costo total de alquiler del turno (ARS):',
+      String(detalle.costo_turno)
+    );
+    if (raw === null) return;
+    const nuevoCosto = Number(raw.replace(/\./g, '').trim());
+    if (Number.isNaN(nuevoCosto) || nuevoCosto < 0) {
+      window.alert('Ingresá un monto válido.');
+      return;
+    }
+    try {
+      await api.actualizarPartido(detalle.id, { costo_turno: nuevoCosto });
+      await cargarListadoYDetalle(detalle.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Error al actualizar costo');
+    }
+  }
+
   async function handleFinalizarPartido() {
     if (!detalle) return;
     if (
@@ -334,7 +354,10 @@ export default function PartidosDashboardPage() {
         </div>
       ) : (
         <>
-          <PartidoKpiCards partido={detalle} />
+          <PartidoKpiCards
+            partido={detalle}
+            onEditCostoTurno={handleEditarCostoTurno}
+          />
           <InscriptosTable
             partido={detalle}
             busyId={busyId}

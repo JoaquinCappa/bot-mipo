@@ -168,7 +168,7 @@ export async function handleListaPegadaEnGrupo(params: {
 
     await params.sendTrackedMessage(
       params.remoteJid,
-      `🔄 *${inscripcionRemitente.jugador.nombre}* liberó su lugar (${baja.partido.metricas.cupos_ocupados}/${baja.partido.cupos})${avisoTardia}.`,
+      `🔄 *${inscripcionRemitente.jugador.nombre}* liberó su lugar${avisoTardia}:\n\n${formatearMensajePartido(baja.partido)}`,
       params.msg
     );
     return true;
@@ -289,28 +289,30 @@ export async function handleListaPegadaEnGrupo(params: {
     );
   }
 
-  // Si pisaron la lista por accidente, publicamos la lista corregida con todos para que nadie quede afuera
-  if (pisaronLaLista) {
-    const partidoActualizado = await obtenerPartidoActivoDetalle();
-    if (partidoActualizado) {
-      await params.sendTrackedMessage(
-        params.remoteJid,
-        `⚠️ *¡Ojo que se había pisado la lista!* Sumé a ${nombresCargados.join(', ')} sin borrar a los que ya estaban:\n\n${formatearMensajePartido(partidoActualizado)}`,
-        params.msg
-      );
-      return true;
-    }
+  const partidoActualizado = await obtenerPartidoActivoDetalle();
+
+  // Si pisaron la lista por accidente, avisamos y publicamos la lista corregida con todos
+  if (pisaronLaLista && partidoActualizado) {
+    await params.sendTrackedMessage(
+      params.remoteJid,
+      `⚠️ *¡Ojo que se había pisado la lista!* Sumé a ${nombresCargados.join(', ')} sin borrar a los que ya estaban:\n\n${formatearMensajePartido(partidoActualizado)}`,
+      params.msg
+    );
+    return true;
   }
 
-  // Confirmación corta de 1 línea en el grupo para no inundar el chat
   const avisoDm =
     invitadosSinTelefono.length === nuevosEnLista.length
       ? `Te mandé info por privado para la seña (${senaStr}).`
       : `Envié el alias (*${env.ALIAS_PAGO}*) por privado para la seña de ${senaStr}.`;
 
+  const bloqueLista = partidoActualizado
+    ? `\n\n${formatearMensajePartido(partidoActualizado)}`
+    : '';
+
   await params.sendTrackedMessage(
     params.remoteJid,
-    `⚽ Cargado ${nombresCargados.join(', ')}. ${avisoDm}`,
+    `⚽ Sumado ${nombresCargados.join(', ')}. ${avisoDm}${bloqueLista}`,
     params.msg
   );
 

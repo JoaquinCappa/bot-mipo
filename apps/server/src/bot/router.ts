@@ -24,15 +24,22 @@ import {
   handleComprobantePrivado,
 } from './handlers/comprobante.handler.js';
 import { handleListaPegadaEnGrupo } from './handlers/lista-grupo.handler.js';
+import {
+  crearPartidoDesdeAnuncioWhatsApp,
+  parsearAnuncioPartido,
+} from './handlers/anuncio-partido.handler.js';
 
 const PARTIDO_ALIASES = new Set(['!partido', '!lista', '!turno', '!cancha']);
 const VOY_ALIASES = new Set(['!voy', '!juego', '!anotame']);
 const BAJA_ALIASES = new Set(['!baja', '!mebajo', '!novoy']);
 const AYUDA_ALIASES = new Set(['!ayuda', '!comandos', '!menu', '!info', '!como']);
 
-// Frases naturales exactas sin signo ! que usan los jugadores en el grupo
-const VOY_NATURAL_REGEX = /^(?:voy|me\s+anoto|anotame)$/i;
-const LISTA_NATURAL_REGEX = /^(?:lista|hay\s+partido\??)$/i;
+// Frases naturales sin signo ! que escriben los jugadores para anotarse, bajarse o consultar
+const VOY_NATURAL_REGEX =
+  /^(?:voy(?:\s+[a-záéíóúñA-ZÁÉÍÓÚÑ\s]{2,35})?|me\s+anoto|anotame|juego)$/i;
+const BAJA_NATURAL_REGEX = /^(?:me\s+bajo|no\s+puedo\s+ir)$/i;
+const LISTA_NATURAL_REGEX =
+  /^(?:lista|hay\s+partido\??|cuando\s+(?:jugamos|se\s+juega)\??|donde\s+(?:jugamos|se\s+juega)\??)$/i;
 
 function extraerTextoMensaje(msg: WAMessage): string {
   const content = extractMessageContent(msg.message);
@@ -64,13 +71,14 @@ function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
   const isGroup = remoteJid.endsWith('@g.us');
   const keyExtra = msg.key as Record<string, unknown>;
 
+  // Cuando el propio número de Mi Potrero escribe en un grupo (fromMe = true), participant puede venir vacío
   const rawSender = isGroup
-    ? msg.key.participant || ''
+    ? msg.key.participant || (msg.key.fromMe && ownPhone ? telefonoToJid(ownPhone) : '')
     : msg.key.fromMe && ownPhone
       ? telefonoToJid(ownPhone)
       : remoteJid;
 
-  if (!rawSender) return null;
+  if (!rawSender && !msg.key.fromMe) return null;
 
   const participantPn =
     (typeof keyExtra.participantPn === 'string' && keyExtra.participantPn) ||
@@ -78,22 +86,24 @@ function resolverIdentidadRemitente(msg: WAMessage, ownPhone: string | null): {
     null;
 
   let telefono: string | null = null;
-  if (esJidTelefono(rawSender)) {
+  if (rawSender && esJidTelefono(rawSender)) {
     telefono = normalizarTelefono(rawSender);
   } else if (participantPn) {
     telefono = normalizarTelefono(participantPn);
+  } else if (msg.key.fromMe && ownPhone) {
+    telefono = ownPhone;
   }
 
   const whatsappLid = normalizarLid(rawSender) || normalizarLid(remoteJid);
 
   const privateReplyJid = telefono
     ? telefonoToJid(telefono)
-    : whatsappLid || rawSender;
+    : whatsappLid || rawSender || remoteJid;
 
   return {
     isGroup,
     remoteJid,
-    senderJid: rawSender,
+    senderJid: rawSender || privateReplyJid,
     telefono,
     whatsappLid,
     privateReplyJid,
@@ -124,7 +134,57 @@ export async function dispatchIncomingMessage(params: {
   const isSelfChat =
     Boolean(ownPhone) && normalizarTelefono(identidad.remoteJid) === ownPhone;
 
-  // 0. Detección automática de LISTA NUMERADA copiada y pegada en el grupo (1. ..., 2. ..., 3. ...)
+  const esDeMiPotrero =
+    Boolean(msg.key.fromMe) ||
+    Boolean(ownPhone && identidad.telefono === ownPhone) ||
+    Boolean(
+      env.ADMIN_NOTIFY_PHONE &&
+        identidad.telefono === normalizarTelefono(env.ADMIN_NOTIFY_PHONE)
+    );
+
+  // 0A. Creación automática de partido cuando el número de Mi Potrero anuncia un turno en el grupo
+  // Ej: "sábado 19 horas en cancha Mendoza Fútbol a 6000 pesos" (o "!crear ..." en cualquier chat)
+  const esComandoCrear = /^!crear\s+/i.test(texto);
+  if (
+    esDeMiPotrero &&
+    texto.length >= 12 &&
+    (esComandoCrear || (identidad.isGroup && !texto.startsWith('!')))
+  ) {
+    const anuncio = parsearAnuncioPartido(texto, esComandoCrear);
+    if (anuncio) {
+      try {
+        const respuestaPartidoCreado =
+          await crearPartidoDesdeAnuncioWhatsApp(anuncio);
+
+        // Si en el mismo mensaje además pegó nombres iniciales (1. Joaco...), procesarlos también
+        if (texto.includes('\n')) {
+          const cargoIniciales = await handleListaPegadaEnGrupo({
+            sock,
+            msg,
+            texto,
+            remoteJid: identidad.remoteJid,
+            telefonoRemitente: identidad.telefono,
+            whatsappLidRemitente: identidad.whatsappLid,
+            privateReplyJid: identidad.privateReplyJid,
+            pushName: msg.pushName ?? null,
+            sendTrackedMessage,
+          });
+          if (cargoIniciales) return;
+        }
+
+        await sendTrackedMessage(
+          identidad.remoteJid,
+          respuestaPartidoCreado,
+          msg
+        );
+        return;
+      } catch (err) {
+        logger.error({ err }, 'Error creando partido desde anuncio en WhatsApp');
+      }
+    }
+  }
+
+  // 0B. Detección automática de LISTA NUMERADA copiada y pegada en el grupo (1. ..., 2. ..., 3. ...)
   if (identidad.isGroup && texto.includes('\n')) {
     try {
       const fueLista = await handleListaPegadaEnGrupo({
@@ -149,11 +209,14 @@ export async function dispatchIncomingMessage(params: {
     }
   }
 
-  // Normalizar frases naturales sin ! ("voy", "me anoto", "anotame", "lista") a comandos equivalentes
+  // Normalizar frases naturales sin ! ("voy", "voy Mati", "me anoto", "anotame", "juego", "me bajo", "lista")
   let textoComando = texto;
   if (!texto.startsWith('!')) {
     if (VOY_NATURAL_REGEX.test(texto)) {
-      textoComando = '!voy';
+      const voyArgMatch = texto.match(/^voy\s+(.+)$/i);
+      textoComando = voyArgMatch?.[1] ? `!voy ${voyArgMatch[1].trim()}` : '!voy';
+    } else if (BAJA_NATURAL_REGEX.test(texto)) {
+      textoComando = '!baja';
     } else if (LISTA_NATURAL_REGEX.test(texto)) {
       textoComando = '!partido';
     }
@@ -191,7 +254,7 @@ export async function dispatchIncomingMessage(params: {
         respuesta = handleAyudaCommand();
       } else {
         respuesta =
-          '🤔 No reconocí ese comando.\nPodés copiar y anotarte directo en la lista del grupo, o escribir *!partido*, *voy*, *!baja* o *!ayuda*.';
+          '🤔 No reconocí ese comando.\nPodés escribir *voy* (o anotarte en la lista), *!partido*, *!baja* o *!ayuda*.';
       }
 
       if (respuesta) {
@@ -245,7 +308,7 @@ export async function dispatchIncomingMessage(params: {
     return;
   }
 
-  // 3. Guía conversacional didáctica en chat privado
+  // 3. Guía conversacional en chat privado: cuando alguien pregunta por privado salta el partido activo
   if (!identidad.isGroup && texto.length > 0) {
     if (msg.key.fromMe && !isSelfChat) {
       return;

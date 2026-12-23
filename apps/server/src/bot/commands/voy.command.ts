@@ -1,5 +1,8 @@
 import { inscribirJugador } from '../../modules/inscripciones/inscripciones.service.js';
-import { formatearDmDatosPago } from '../templates/messages.js';
+import {
+  formatearDmDatosPago,
+  formatearMensajePartido,
+} from '../templates/messages.js';
 
 export interface VoyCommandContext {
   telefono: string | null;
@@ -32,21 +35,24 @@ export async function handleVoyCommand(ctx: VoyCommandContext): Promise<string> 
       });
 
       if (!ctx.isGroup) {
-        return `ℹ️ *${nombre}*, ya figurás anotado en el lugar #${posicion}/${cuposTotales}.\n\n${dmTexto}`;
+        return `ℹ️ *${nombre}*, ya figurás en la lista (#${posicion}/${cuposTotales}).\n\n${dmTexto}`;
       }
 
       await ctx.sendPrivateDm(dmTexto);
-      return `ℹ️ *${nombre}*, ya estás anotado (#${posicion}/${cuposTotales} — *pendiente*). Te reenvié el alias por privado.`;
+      return `ℹ️ *${nombre}*, ya estás en la lista (#${posicion}/${cuposTotales} — falta señar). Te reenvié el alias por privado.\n\n${formatearMensajePartido(partido)}`;
     }
 
     const estadoLabel =
-      inscripcion.estado_pago === 'pagado' ? '✅ pagado' : '🧾 en revisión';
-    return `ℹ️ *${nombre}*, ya estás anotado en el puesto #${posicion}/${cuposTotales} (${estadoLabel}).`;
+      inscripcion.estado_pago === 'pagado' ? '✅ señado' : '🧾 en revisión';
+    return `ℹ️ *${nombre}*, ya estás en la lista en el puesto #${posicion}/${cuposTotales} (${estadoLabel}).\n\n${formatearMensajePartido(partido)}`;
   }
 
-  // Si ya tenía pago aprobado (ej. se había dado de baja y volvió a entrar)
   if (inscripcion.estado_pago === 'pagado') {
-    return `⚽ *¡Anotado de nuevo ${nombre}!* (#${posicion}/${cuposTotales}) — Tu pago previo sigue vigente ✅.`;
+    return [
+      `⚽ *¡Sumado de nuevo ${nombre}!* (#${posicion}/${cuposTotales} — pago vigente ✅)`,
+      '',
+      formatearMensajePartido(partido),
+    ].join('\n');
   }
 
   const dmTexto = formatearDmDatosPago({
@@ -56,13 +62,14 @@ export async function handleVoyCommand(ctx: VoyCommandContext): Promise<string> 
   });
 
   if (!ctx.isGroup) {
-    return dmTexto;
+    return `${dmTexto}\n\n${formatearMensajePartido(partido)}`;
   }
 
   await ctx.sendPrivateDm(dmTexto);
 
   return [
-    `⚽ *¡Anotado ${nombre}!* (Cupo *#${posicion}/${cuposTotales}* — ⏳ _falta señar_)`,
-    `📩 *Revisá tu chat privado:* te mandé el alias (*mi.potrero*) en un mensaje listo para copiar. Mandame por ahí la captura de la seña para confirmar tu lugar.`,
+    `⚽ *¡Sumado ${nombre}!* (#${posicion}/${cuposTotales} — _te mandé el alias por privado para la seña_)`,
+    '',
+    formatearMensajePartido(partido),
   ].join('\n');
 }

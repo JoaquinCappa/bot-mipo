@@ -1,5 +1,6 @@
 import { env } from '../../config/env.js';
 import { darDeBajaInscripcion } from '../../modules/inscripciones/inscripciones.service.js';
+import { formatearMensajePartido } from '../templates/messages.js';
 
 export async function handleBajaCommand(params: {
   telefono: string | null;
@@ -11,28 +12,26 @@ export async function handleBajaCommand(params: {
   });
 
   const { inscripcion, partido, esBajaTardia, teniaPagoAprobado } = resultado;
-  const cuposStr = `${partido.metricas.cupos_ocupados}/${partido.cupos}`;
 
-  const lineas = [
-    `🔄 *Baja procesada* para *${inscripcion.jugador.nombre}*.`,
-    `👥 Cupos ahora: *${cuposStr}* (${partido.estado === 'abierto' ? '🟢 hay lugar libre' : partido.estado}).`,
-  ];
+  const lineas = [`🔄 *Baja registrada:* se liberó el lugar de *${inscripcion.jugador.nombre}*.`];
 
   if (esBajaTardia) {
     lineas.push(
-      `⚠️ *Atención:* Al faltar menos de ${env.HORAS_LIMITE_BAJA}h para el partido, se registró como *baja tardía* en tu historial.`
+      `⚠️ _Al faltar menos de ${env.HORAS_LIMITE_BAJA}h para el partido, sumó 1 baja tardía en el historial._`
     );
   } else {
     lineas.push(
-      `✅ Avisaste con más de ${env.HORAS_LIMITE_BAJA}h de anticipación (sin penalización).`
+      `✅ _Avisó con más de ${env.HORAS_LIMITE_BAJA}h de anticipación (sin penalización)._`
     );
   }
 
   if (teniaPagoAprobado) {
     lineas.push(
-      `💬 Como tu pago ya figuraba aprobado, le avisamos al administrador para gestionar tu saldo.`
+      `💬 _Se avisó al administrador para gestionar la seña abonada._`
     );
   }
+
+  lineas.push('', formatearMensajePartido(partido));
 
   return lineas.join('\n');
 }

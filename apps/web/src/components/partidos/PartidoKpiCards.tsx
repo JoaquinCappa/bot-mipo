@@ -10,7 +10,13 @@ import {
 import type { PartidoDetalleDTO } from '@mi-potrero/shared';
 import { formatARS } from '@/lib/format';
 
-export function PartidoKpiCards({ partido }: { partido: PartidoDetalleDTO }) {
+export function PartidoKpiCards({
+  partido,
+  onEditCostoTurno,
+}: {
+  partido: PartidoDetalleDTO;
+  onEditCostoTurno?: () => void;
+}) {
   const { metricas } = partido;
   const cuposLibres = Math.max(0, metricas.cupos_totales - metricas.cupos_ocupados);
   const gananciaPositiva = metricas.ganancia_neta >= 0;
@@ -87,8 +93,19 @@ export function PartidoKpiCards({ partido }: { partido: PartidoDetalleDTO }) {
           <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
             Costo del Turno
           </span>
-          <div className="h-8 w-8 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center">
-            <Receipt className="h-4 w-4" />
+          <div className="flex items-center gap-1.5">
+            {onEditCostoTurno && (
+              <button
+                type="button"
+                onClick={onEditCostoTurno}
+                className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2 py-1 rounded-md transition-colors"
+              >
+                Editar costo
+              </button>
+            )}
+            <div className="h-8 w-8 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center">
+              <Receipt className="h-4 w-4" />
+            </div>
           </div>
         </div>
         <div className="text-3xl font-bold text-slate-900">
