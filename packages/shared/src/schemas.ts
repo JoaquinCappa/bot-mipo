@@ -71,6 +71,8 @@ export interface InscripcionDTO {
   jugador_id: string;
   estado_pago: EstadoPago;
   comprobante_url: string | null;
+  anotado_por: string | null;
+  en_grupo: boolean | null;
   activa: boolean;
   baja_at: string | null;
   fue_baja_tardia: boolean;

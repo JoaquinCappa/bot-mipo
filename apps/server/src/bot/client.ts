@@ -18,6 +18,7 @@ import {
   getCachedGroups,
   ingestContacts,
   ingestGroupsMetadata,
+  loadContactsCache,
   resolvePhoneFromLid,
   type GroupSummaryDTO,
 } from './lid-resolver.js';
@@ -33,7 +34,10 @@ import {
   extraerTextoMensaje,
   resolverIdentidadRemitente,
 } from './router.js';
-import { handleListaPegadaEnGrupo } from './handlers/lista-grupo.handler.js';
+import {
+  handleListaPegadaEnGrupo,
+  parsearListaNumeradaGrupo,
+} from './handlers/lista-grupo.handler.js';
 
 const logger = pino({ level: 'warn' });
 
@@ -257,7 +261,10 @@ export async function startWhatsAppBot(): Promise<void> {
 
     botState.state = 'connecting';
 
-    const { state, saveCreds } = await usePostgresAuthState(env.BAILEYS_AUTH_DIR);
+    const [{ state, saveCreds }] = await Promise.all([
+      usePostgresAuthState(env.BAILEYS_AUTH_DIR),
+      loadContactsCache(),
+    ]);
 
     let version: [number, number, number] | undefined;
     try {
@@ -301,6 +308,11 @@ export async function startWhatsAppBot(): Promise<void> {
       ingestContacts(contacts);
     });
 
+    sock.ev.on('group-participants.update', () => {
+      if (activeSocket !== sock || isShuttingDown) return;
+      void refreshGroupsFromWhatsApp();
+    });
+
     // Sincronizar historial reciente al vincular el QR para cargar el contexto del grupo
     sock.ev.on('messaging-history.set', async ({ contacts, messages }) => {
       if (activeSocket !== sock) return;
@@ -335,7 +347,7 @@ export async function startWhatsAppBot(): Promise<void> {
         });
         syncedGroupMsgs++;
 
-        if (txt.includes('\n') && /^\s*1\s*[\.\-\)\:]/m.test(txt)) {
+        if (parsearListaNumeradaGrupo(txt).esLista) {
           latestListByGroup.set(jid, m);
         }
       }

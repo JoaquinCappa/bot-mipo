@@ -1,17 +1,30 @@
+import { randomUUID } from 'node:crypto';
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { PartidoDetalleDTO } from '@mi-potrero/shared';
 import { env } from '../../config/env.js';
 import { prisma } from '../../db/prisma.js';
 import { buscarJugadorPorIdentidad } from '../../modules/jugadores/jugadores.service.js';
-import { obtenerPartidoActivoDetalle } from '../../modules/partidos/partidos.service.js';
+import {
+  obtenerPartidoActivoDetalle,
+  obtenerPartidoDetalle,
+} from '../../modules/partidos/partidos.service.js';
 import {
   darDeBajaInscripcion,
   inscribirJugador,
+  type ResultadoInscripcion,
 } from '../../modules/inscripciones/inscripciones.service.js';
-import { formatearMonedaARS, telefonoToJid } from '../../utils/phone.js';
+import {
+  formatearMonedaARS,
+  normalizarLid,
+  normalizarTelefono,
+  telefonoToJid,
+} from '../../utils/phone.js';
 import {
   getSenaNotifiedCount,
   incrementSenaNotifiedCount,
 } from '../context/chat-context.js';
+import { resolveGroupMemberByName } from '../lid-resolver.js';
+import { getActiveGroupJid } from '../postgres-auth-state.js';
 import {
   formatearDmDatosPago,
   formatearMensajePartido,
@@ -71,17 +84,22 @@ export function parsearListaNumeradaGrupo(texto: string): {
   const numerosVistos = new Set<number>();
   const ocupados: Array<{ slot: number; nombre: string; norm: string }> = [];
 
-  const lineRegex = /^\s*(\d{1,2})\s*[\.\-\)\:]\s*(.*)$/;
+  // Soporta "1-santi", "2 jhoan", "3. Daniel", "4) Alejo", "5: Nico", "1️⃣ Mati", o casilleros vacíos ("11-", "12 ")
+  const lineRegex = /^\s*(\d{1,2})(?:\s*[\.\-\)\:]+\s*(.*)|\s+(.*)|\s*$)$/;
 
   for (const linea of lineas) {
-    const match = linea.match(lineRegex);
+    const cleanedLine = linea
+      .replace(/[\uFE0F\u20E3]/g, '. ')
+      .replace(/^\s*[*_]+/, '');
+    const match = cleanedLine.match(lineRegex);
     if (!match) continue;
 
     const slot = Number(match[1]);
     if (slot < 1 || slot > 30) continue;
 
     numerosVistos.add(slot);
-    const nombreLimpio = limpiarNombreSlot(match[2] ?? '');
+    const rawNombre = (match[2] ?? match[3] ?? '').trim();
+    const nombreLimpio = limpiarNombreSlot(rawNombre);
     if (nombreLimpio) {
       ocupados.push({
         slot,
@@ -92,13 +110,243 @@ export function parsearListaNumeradaGrupo(texto: string): {
   }
 
   const esLista =
-    numerosVistos.size >= 4 && numerosVistos.has(1) && numerosVistos.has(2);
+    numerosVistos.size >= 2 &&
+    numerosVistos.has(1) &&
+    numerosVistos.has(2) &&
+    ocupados.length >= 1;
 
   return {
     esLista,
     totalLineasNumeradas: numerosVistos.size,
     ocupados,
   };
+}
+
+/**
+ * Inscribe a un tercero nombrado (ej: desde lista pegada o "anotalo a Tincho") evitando
+ * colisionar con jugadores ya anotados en el mismo partido (como dos "Santi") e intentando
+ * resolver su teléfono real tanto desde el CRM como desde los integrantes del grupo de WhatsApp.
+ */
+export async function inscribirTerceroConResolucion(params: {
+  partidoId: string;
+  nombre: string;
+  anotadoPor: string | null;
+  activeGroupId: string | null;
+  jugadorIdsEnPartido: Set<string>;
+  phonesEnPartido: Set<string>;
+  lidsEnPartido: Set<string>;
+  sendTrackedMessage?: (jid: string, text: string, quoted?: WAMessage) => Promise<void>;
+}): Promise<{ resultado: ResultadoInscripcion; dmEnviadoAlJugador: boolean }> {
+  // 1. Buscar coincidencias exactas en el CRM que todavía NO estén inscriptas en este partido
+  const candidatosCrm = await prisma.jugador.findMany({
+    where: {
+      nombre: { equals: params.nombre, mode: 'insensitive' },
+    },
+    orderBy: { asistencias: 'desc' },
+  });
+
+  const realesDisponibles = candidatosCrm.filter(
+    (c) =>
+      !params.jugadorIdsEnPartido.has(c.id) &&
+      !c.telefono.startsWith('invitado_') &&
+      !c.telefono.startsWith('lid_')
+  );
+
+  // Solo asociar automáticamente a un jugador real del CRM si la coincidencia no es ambigua
+  const jugadorCrm =
+    realesDisponibles.length === 1 ? realesDisponibles[0]! : null;
+
+  if (jugadorCrm) {
+    const res = await inscribirJugador({
+      partidoId: params.partidoId,
+      telefono: jugadorCrm.telefono,
+      whatsappLid: jugadorCrm.whatsapp_lid,
+      nombre: jugadorCrm.nombre,
+      anotadoPor: params.anotadoPor,
+    });
+    params.jugadorIdsEnPartido.add(res.inscripcion.jugador_id);
+    params.phonesEnPartido.add(normalizarTelefono(jugadorCrm.telefono));
+    if (jugadorCrm.whatsapp_lid) {
+      const lidNorm = normalizarLid(jugadorCrm.whatsapp_lid);
+      if (lidNorm) params.lidsEnPartido.add(lidNorm);
+    }
+
+    let dmEnviadoAlJugador = false;
+    if (params.sendTrackedMessage && res.inscripcion.estado_pago === 'pendiente') {
+      const yaNotificado = await getSenaNotifiedCount(
+        params.partidoId,
+        jugadorCrm.telefono
+      );
+      if (yaNotificado === 0) {
+        const jidCrm = telefonoToJid(jugadorCrm.telefono);
+        const dmTexto = formatearDmDatosPago({
+          nombreJugador: res.inscripcion.jugador.nombre,
+          partido: res.partido,
+          posicion: res.posicion,
+        });
+        await params.sendTrackedMessage(jidCrm, dmTexto).catch(() => {});
+        await params.sendTrackedMessage(jidCrm, env.ALIAS_PAGO).catch(() => {});
+        await incrementSenaNotifiedCount(
+          params.partidoId,
+          jugadorCrm.telefono,
+          1
+        );
+        dmEnviadoAlJugador = true;
+      }
+    }
+
+    return { resultado: res, dmEnviadoAlJugador };
+  }
+
+  // 2. Buscar coincidencia única entre los integrantes conocidos del grupo de WhatsApp
+  const miembroGrupo = resolveGroupMemberByName(
+    params.activeGroupId,
+    params.nombre,
+    params.phonesEnPartido,
+    params.lidsEnPartido
+  );
+
+  if (miembroGrupo && (miembroGrupo.phone || miembroGrupo.lid)) {
+    const res = await inscribirJugador({
+      partidoId: params.partidoId,
+      telefono: miembroGrupo.phone,
+      whatsappLid: miembroGrupo.lid,
+      nombre: params.nombre,
+      nombreExplicit: true,
+      anotadoPor: params.anotadoPor,
+    });
+    params.jugadorIdsEnPartido.add(res.inscripcion.jugador_id);
+    if (miembroGrupo.phone) params.phonesEnPartido.add(miembroGrupo.phone);
+    if (miembroGrupo.lid) params.lidsEnPartido.add(miembroGrupo.lid);
+
+    let dmEnviadoAlJugador = false;
+    const targetDmJid = miembroGrupo.phone
+      ? telefonoToJid(miembroGrupo.phone)
+      : miembroGrupo.lid!;
+    const dmKey = miembroGrupo.phone || miembroGrupo.lid!;
+
+    if (params.sendTrackedMessage && res.inscripcion.estado_pago === 'pendiente') {
+      const yaNotificado = await getSenaNotifiedCount(params.partidoId, dmKey);
+      if (yaNotificado === 0) {
+        const dmTexto = formatearDmDatosPago({
+          nombreJugador: res.inscripcion.jugador.nombre,
+          partido: res.partido,
+          posicion: res.posicion,
+        });
+        await params.sendTrackedMessage(targetDmJid, dmTexto).catch(() => {});
+        await params
+          .sendTrackedMessage(targetDmJid, env.ALIAS_PAGO)
+          .catch(() => {});
+        await incrementSenaNotifiedCount(params.partidoId, dmKey, 1);
+        dmEnviadoAlJugador = true;
+      }
+    }
+
+    return { resultado: res, dmEnviadoAlJugador };
+  }
+
+  // 3. Invitado / jugador cuyo WhatsApp todavía no se pudo vincular
+  const guestPhone = `invitado_${Date.now()}_${randomUUID().slice(0, 6)}`;
+  const res = await inscribirJugador({
+    partidoId: params.partidoId,
+    telefono: guestPhone,
+    nombre: params.nombre,
+    nombreExplicit: true,
+    anotadoPor: params.anotadoPor,
+  });
+  params.jugadorIdsEnPartido.add(res.inscripcion.jugador_id);
+
+  return { resultado: res, dmEnviadoAlJugador: false };
+}
+
+function buildPartidoTrackerSets(partido: PartidoDetalleDTO): {
+  jugadorIdsEnPartido: Set<string>;
+  phonesEnPartido: Set<string>;
+  lidsEnPartido: Set<string>;
+} {
+  const jugadorIdsEnPartido = new Set<string>();
+  const phonesEnPartido = new Set<string>();
+  const lidsEnPartido = new Set<string>();
+
+  for (const insc of partido.inscripciones) {
+    jugadorIdsEnPartido.add(insc.jugador_id);
+    if (
+      !insc.jugador.telefono.startsWith('invitado_') &&
+      !insc.jugador.telefono.startsWith('lid_')
+    ) {
+      phonesEnPartido.add(normalizarTelefono(insc.jugador.telefono));
+    }
+    const lid = normalizarLid(insc.jugador.whatsapp_lid);
+    if (lid) lidsEnPartido.add(lid);
+  }
+
+  return { jugadorIdsEnPartido, phonesEnPartido, lidsEnPartido };
+}
+
+/**
+ * Importación manual de una lista de WhatsApp desde el panel administrativo.
+ */
+export async function importarListaManualEnPartido(params: {
+  partidoId: string;
+  texto: string;
+  anotadoPor?: string;
+}): Promise<{ cargados: number; partido: PartidoDetalleDTO }> {
+  const parsed = parsearListaNumeradaGrupo(params.texto);
+  const nombres =
+    parsed.ocupados.length > 0
+      ? parsed.ocupados.map((o) => o.nombre)
+      : params.texto
+          .split(/\r?\n/)
+          .map((l) =>
+            limpiarNombreSlot(
+              l
+                .replace(/[\uFE0F\u20E3]/g, '. ')
+                .replace(/^\s*\d{1,2}(?:\s*[\.\-\)\:]+\s*|\s+)/, '')
+                .trim()
+            )
+          )
+          .filter((n): n is string => Boolean(n && n.length >= 2));
+
+  const [partidoInicial, activeGroupId] = await Promise.all([
+    obtenerPartidoDetalle(params.partidoId),
+    getActiveGroupJid(),
+  ]);
+
+  const { jugadorIdsEnPartido, phonesEnPartido, lidsEnPartido } =
+    buildPartidoTrackerSets(partidoInicial);
+
+  const existentesNoMatcheados = partidoInicial.inscripciones.map((insc) => ({
+    norm: normalizarNombreComparacion(insc.jugador.nombre),
+    matched: false,
+  }));
+
+  const porAnotar: string[] = [];
+  for (const nom of nombres) {
+    const norm = normalizarNombreComparacion(nom);
+    const yaExiste = existentesNoMatcheados.find((e) => !e.matched && e.norm === norm);
+    if (yaExiste) {
+      yaExiste.matched = true;
+    } else {
+      porAnotar.push(nom);
+    }
+  }
+
+  let cargados = 0;
+  for (const nom of porAnotar) {
+    await inscribirTerceroConResolucion({
+      partidoId: params.partidoId,
+      nombre: nom,
+      anotadoPor: params.anotadoPor ?? 'Mi Potrero',
+      activeGroupId: env.GRUPO_PERMITIDO_JID ?? activeGroupId,
+      jugadorIdsEnPartido,
+      phonesEnPartido,
+      lidsEnPartido,
+    });
+    cargados++;
+  }
+
+  const partido = await obtenerPartidoDetalle(params.partidoId);
+  return { cargados, partido };
 }
 
 export async function handleListaPegadaEnGrupo(params: {
@@ -185,13 +433,26 @@ export async function handleListaPegadaEnGrupo(params: {
     faltantesEnLista.length > 0 &&
     nuevosEnLista.length > 0;
 
+  const anfitrionLabel = params.msg.key.fromMe
+    ? 'Mi Potrero'
+    : jugadorRemitente?.nombre ||
+      params.pushName?.trim() ||
+      params.telefonoRemitente ||
+      'Jugador del grupo';
+
+  const activeGroupId =
+    env.GRUPO_PERMITIDO_JID ?? (await getActiveGroupJid()) ?? params.remoteJid;
+
+  const { jugadorIdsEnPartido, phonesEnPartido, lidsEnPartido } =
+    buildPartidoTrackerSets(partido);
+
   let remitenteAsignado = Boolean(inscripcionRemitente);
   const nombresParaRemitente: string[] = [];
   let primeraPosicionRemitente = 1;
   const nombresCargados: string[] = [];
 
   for (const nuevo of nuevosEnLista) {
-    // 1. ¿El remitente aún no estaba anotado y se acaba de anotar él mismo? (no aplica si el mensaje es del admin)
+    // 1. ¿El remitente aún no estaba anotado y se acaba de anotar él mismo?
     const coincidePushName =
       Boolean(params.pushName) &&
       normalizarNombreComparacion(params.pushName!) === nuevo.norm;
@@ -210,7 +471,16 @@ export async function handleListaPegadaEnGrupo(params: {
         whatsappLid: params.whatsappLidRemitente,
         nombre: nuevo.nombre,
         nombreExplicit: true,
+        anotadoPor: null, // se anotó él mismo
       });
+      jugadorIdsEnPartido.add(res.inscripcion.jugador_id);
+      if (params.telefonoRemitente) {
+        phonesEnPartido.add(normalizarTelefono(params.telefonoRemitente));
+      }
+      if (params.whatsappLidRemitente) {
+        const lidNorm = normalizarLid(params.whatsappLidRemitente);
+        if (lidNorm) lidsEnPartido.add(lidNorm);
+      }
 
       nombresCargados.push(
         `*${res.inscripcion.jugador.nombre}* (#${res.posicion}/${res.cuposTotales})`
@@ -225,70 +495,26 @@ export async function handleListaPegadaEnGrupo(params: {
       continue;
     }
 
-    // 2. ¿Existe ya en el CRM un jugador con ese nombre y teléfono real?
-    const jugadorCrm = await prisma.jugador.findFirst({
-      where: {
-        nombre: { equals: nuevo.nombre, mode: 'insensitive' },
-      },
-    });
-
-    if (
-      jugadorCrm &&
-      !jugadorCrm.telefono.startsWith('invitado_') &&
-      !jugadorCrm.telefono.startsWith('lid_')
-    ) {
-      const res = await inscribirJugador({
-        partidoId: partido.id,
-        telefono: jugadorCrm.telefono,
-        whatsappLid: jugadorCrm.whatsapp_lid,
-        nombre: jugadorCrm.nombre,
-      });
-
-      nombresCargados.push(
-        `*${res.inscripcion.jugador.nombre}* (#${res.posicion}/${res.cuposTotales})`
-      );
-
-      if (res.inscripcion.estado_pago === 'pendiente') {
-        const yaNotificado = await getSenaNotifiedCount(
-          partido.id,
-          jugadorCrm.telefono
-        );
-        if (yaNotificado === 0) {
-          const jidCrm = telefonoToJid(jugadorCrm.telefono);
-          const dmTexto = formatearDmDatosPago({
-            nombreJugador: res.inscripcion.jugador.nombre,
-            partido: res.partido,
-            posicion: res.posicion,
-          });
-          await params.sendTrackedMessage(jidCrm, dmTexto).catch(() => {});
-          await params.sendTrackedMessage(jidCrm, env.ALIAS_PAGO).catch(() => {});
-          await incrementSenaNotifiedCount(partido.id, jugadorCrm.telefono, 1);
-        }
-      }
-      continue;
-    }
-
-    // 3. Invitado / tercero agregado en la lista cuyo teléfono aún no conocemos
-    const anfitrion = jugadorRemitente?.nombre || params.pushName;
-    const guestLabel =
-      !params.msg.key.fromMe && anfitrion
-        ? `${nuevo.nombre} (inv. ${anfitrion})`
-        : nuevo.nombre;
-
-    const guestPhone = `invitado_${Date.now()}_${nuevo.slot}`;
-    const res = await inscribirJugador({
+    // 2. Tercero / amigo / integrante de la lista con atribución de quién lo anotó
+    const { resultado, dmEnviadoAlJugador } = await inscribirTerceroConResolucion({
       partidoId: partido.id,
-      telefono: guestPhone,
-      nombre: guestLabel,
-      nombreExplicit: true,
+      nombre: nuevo.nombre,
+      anotadoPor: anfitrionLabel,
+      activeGroupId,
+      jugadorIdsEnPartido,
+      phonesEnPartido,
+      lidsEnPartido,
+      sendTrackedMessage: params.sendTrackedMessage,
     });
 
     nombresCargados.push(
-      `*${res.inscripcion.jugador.nombre}* (#${res.posicion}/${res.cuposTotales})`
+      `*${resultado.inscripcion.jugador.nombre}* (#${resultado.posicion}/${resultado.cuposTotales})`
     );
-    if (!params.msg.key.fromMe) {
+
+    // Si es acompañante que todavía no recibió DM propio, consolidar la seña con el remitente
+    if (!params.msg.key.fromMe && !dmEnviadoAlJugador) {
       if (nombresParaRemitente.length === 0) {
-        primeraPosicionRemitente = res.posicion;
+        primeraPosicionRemitente = resultado.posicion;
       }
       nombresParaRemitente.push(nuevo.nombre);
     }
@@ -336,7 +562,6 @@ export async function handleListaPegadaEnGrupo(params: {
         nombresParaRemitente.length
       );
     } else if (partidoActual && yaNotificados > 0) {
-      // Ya le habíamos pedido seña antes, pero acaba de sumar más lugares nuevos en esta lista
       const extraSena = formatearMonedaARS(
         env.MONTO_SENA * nombresParaRemitente.length
       );

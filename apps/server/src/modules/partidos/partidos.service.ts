@@ -8,19 +8,37 @@ import type {
   UpdatePartidoInput,
 } from '@mi-potrero/shared';
 import { prisma } from '../../db/prisma.js';
+import { env } from '../../config/env.js';
+import { isPlayerInGroup } from '../../bot/lid-resolver.js';
+import {
+  getActiveGroupJid,
+  getCachedActiveGroupJid,
+} from '../../bot/postgres-auth-state.js';
 import { DomainError } from '../../utils/errors.js';
 import { toJugadorDTO } from '../jugadores/jugadores.service.js';
 
 type InscripcionConJugador = Inscripcion & { jugador: Jugador };
 type PartidoConInscripciones = Partido & { inscripciones: InscripcionConJugador[] };
 
-export function toInscripcionDTO(row: InscripcionConJugador): InscripcionDTO {
+export function toInscripcionDTO(
+  row: InscripcionConJugador,
+  activeGroupJid?: string | null
+): InscripcionDTO {
+  const groupId =
+    activeGroupJid ?? env.GRUPO_PERMITIDO_JID ?? getCachedActiveGroupJid();
   return {
     id: row.id,
     partido_id: row.partido_id,
     jugador_id: row.jugador_id,
     estado_pago: row.estado_pago,
     comprobante_url: row.comprobante_url,
+    anotado_por: row.anotado_por ?? null,
+    en_grupo: isPlayerInGroup({
+      groupId,
+      telefono: row.jugador.telefono,
+      whatsappLid: row.jugador.whatsapp_lid,
+      nombre: row.jugador.nombre,
+    }),
     activa: row.activa,
     baja_at: row.baja_at ? row.baja_at.toISOString() : null,
     fue_baja_tardia: row.fue_baja_tardia,
@@ -87,16 +105,19 @@ export function toPartidoDTO(partido: Partido, inscripciones: Inscripcion[]): Pa
   };
 }
 
-export function toPartidoDetalleDTO(row: PartidoConInscripciones): PartidoDetalleDTO {
+export function toPartidoDetalleDTO(
+  row: PartidoConInscripciones,
+  activeGroupJid?: string | null
+): PartidoDetalleDTO {
   const activas = row.inscripciones
     .filter((i) => i.activa)
     .sort((a, b) => a.created_at.getTime() - b.created_at.getTime())
-    .map(toInscripcionDTO);
+    .map((r) => toInscripcionDTO(r, activeGroupJid));
 
   const bajas = row.inscripciones
     .filter((i) => !i.activa)
     .sort((a, b) => (b.baja_at?.getTime() ?? 0) - (a.baja_at?.getTime() ?? 0))
-    .map(toInscripcionDTO);
+    .map((r) => toInscripcionDTO(r, activeGroupJid));
 
   return {
     ...toPartidoDTO(row, row.inscripciones),
@@ -115,36 +136,44 @@ export async function listarPartidos(): Promise<PartidoDTO[]> {
 }
 
 export async function obtenerPartidoDetalle(id: string): Promise<PartidoDetalleDTO> {
-  const row = await prisma.partido.findUnique({
-    where: { id },
-    include: {
-      inscripciones: {
-        include: { jugador: true },
+  const [row, activeGroup] = await Promise.all([
+    prisma.partido.findUnique({
+      where: { id },
+      include: {
+        inscripciones: {
+          include: { jugador: true },
+        },
       },
-    },
-  });
+    }),
+    getActiveGroupJid(),
+  ]);
 
   if (!row) {
     throw new DomainError('Partido no encontrado', 'NOT_FOUND', 404);
   }
 
-  return toPartidoDetalleDTO(row);
+  return toPartidoDetalleDTO(row, env.GRUPO_PERMITIDO_JID ?? activeGroup);
 }
 
 export async function obtenerPartidoActivoDetalle(): Promise<PartidoDetalleDTO | null> {
-  const row = await prisma.partido.findFirst({
-    where: {
-      estado: { in: ['abierto', 'completo'] },
-    },
-    orderBy: { created_at: 'desc' },
-    include: {
-      inscripciones: {
-        include: { jugador: true },
+  const [row, activeGroup] = await Promise.all([
+    prisma.partido.findFirst({
+      where: {
+        estado: { in: ['abierto', 'completo'] },
       },
-    },
-  });
+      orderBy: { created_at: 'desc' },
+      include: {
+        inscripciones: {
+          include: { jugador: true },
+        },
+      },
+    }),
+    getActiveGroupJid(),
+  ]);
 
-  return row ? toPartidoDetalleDTO(row) : null;
+  return row
+    ? toPartidoDetalleDTO(row, env.GRUPO_PERMITIDO_JID ?? activeGroup)
+    : null;
 }
 
 export async function crearPartido(input: CreatePartidoInput): Promise<PartidoDetalleDTO> {

@@ -82,6 +82,7 @@ model Inscripcion {
   jugador_id      String     @db.Uuid
   estado_pago     EstadoPago @default(pendiente)
   comprobante_url String?    @db.Text
+  anotado_por     String?    @db.VarChar(120)
   activa          Boolean    @default(true)
   baja_at         DateTime?  @db.Timestamptz(6)
   fue_baja_tardia Boolean    @default(false)

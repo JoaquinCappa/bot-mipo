@@ -32,6 +32,7 @@ export async function inscribirJugador(params: {
   whatsappLid?: string | null;
   nombre?: string | null;
   nombreExplicit?: boolean;
+  anotadoPor?: string | null;
 }): Promise<ResultadoInscripcion> {
   const txResult = await prisma.$transaction(async (tx) => {
     let targetPartidoId = params.partidoId;
@@ -140,6 +141,8 @@ export async function inscribirJugador(params: {
     const estadoPagoInicial =
       previa?.estado_pago === 'pagado' ? 'pagado' : 'pendiente';
 
+    const anotadoPorClean = params.anotadoPor?.trim() || null;
+
     const guardada = await tx.inscripcion.upsert({
       where: {
         partido_id_jugador_id: {
@@ -151,6 +154,7 @@ export async function inscribirJugador(params: {
         partido_id: partido.id,
         jugador_id: jugador.id,
         estado_pago: 'pendiente',
+        anotado_por: anotadoPorClean,
         activa: true,
       },
       update: {
@@ -158,6 +162,7 @@ export async function inscribirJugador(params: {
         baja_at: null,
         fue_baja_tardia: false,
         estado_pago: estadoPagoInicial,
+        anotado_por: anotadoPorClean,
       },
       include: { jugador: true },
     });

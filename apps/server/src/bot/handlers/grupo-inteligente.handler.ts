@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { env } from '../../config/env.js';
@@ -9,7 +10,12 @@ import {
 } from '../../modules/jugadores/jugadores.service.js';
 import { obtenerPartidoActivoDetalle } from '../../modules/partidos/partidos.service.js';
 import { DomainError } from '../../utils/errors.js';
-import { formatearFechaHoraAR, formatearMonedaARS } from '../../utils/phone.js';
+import {
+  formatearFechaHoraAR,
+  formatearMonedaARS,
+  normalizarLid,
+  normalizarTelefono,
+} from '../../utils/phone.js';
 import { handleBajaCommand } from '../commands/baja.command.js';
 import { handlePartidoCommand } from '../commands/partido.command.js';
 import {
@@ -19,9 +25,11 @@ import {
 } from '../context/chat-context.js';
 import {
   addEscalacionHumana,
+  getActiveGroupJid,
   getEffectiveGeminiApiKey,
 } from '../postgres-auth-state.js';
 import { formatearDmDatosPago } from '../templates/messages.js';
+import { inscribirTerceroConResolucion } from './lista-grupo.handler.js';
 
 export interface GrupoMessageContext {
   sock: WASocket;
@@ -51,9 +59,13 @@ const ASISTENCIA_UNO_REGEX =
 const ASISTENCIA_CANTIDAD_REGEX =
   /^(?:(?:yo\s+)?(?:estoy|voy|juego|me\s+anoto|me\s+sumo)\s*(?:\+\s*(\d{1,2})|\s+con\s+(un|una|dos|tres|cuatro|cinco|\d{1,2})(?:\s+(?:amigo|amigos|pibes|chicos|compa[ñn]eros|m[aá]s))?)|(?:somos|vamos)\s+(\d{1,2}|dos|tres|cuatro|cinco|seis)(?:\s+(?:seguros|fijos|amigos|pibes|chicos))?)[\s!.]*$/i;
 
-// Nombre explícito o tercero ("estoy Mati", "anotalo a Tincho", "voy con Lucas")
+// Remitente + acompañantes nombrados ("voy con Lucas", "estoy con Tincho y Santi", "llevo a Mati y a Alejo")
+const ASISTENCIA_CON_ACOMPANANTES_REGEX =
+  /^(?:(?:yo\s+)?(?:estoy|voy|juego|me\s+anoto|me\s+sumo|confirmo)\s+con\s+|(?:llevo|traigo)\s+a\s+)([a-záéíóúñA-ZÁÉÍÓÚÑ][^0-9\n]{1,60})[\s!.]*$/i;
+
+// Nombre explícito o tercero ("estoy Mati", "estoy como Mati", "anotalo a Tincho", "anotalo a Tincho y a Lucas")
 const ASISTENCIA_CON_NOMBRE_REGEX =
-  /^(?:(?:yo\s+)?(?:estoy|voy|anotame|sumame)\s+(?:como\s+)?([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,25})|(?:anot[aá](?:lo)?|sum[aá](?:lo)?)\s+a\s+([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,25}))[\s!.]*$/i;
+  /^(?:(?:yo\s+)?(?:estoy|voy|anotame|sumame)\s+(?:como\s+)?(?!con\b|un\b|una\b|dos\b|tres\b|cuatro\b|cinco\b)([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,25})|(?:anot[aá](?:lo|los)?|sum[aá](?:lo|los)?)\s+a\s+([a-záéíóúñA-ZÁÉÍÓÚÑ][^0-9\n]{1,50}))[\s!.]*$/i;
 
 const BAJA_DIRECTA_REGEX =
   /^(?:me\s+bajo|no\s+voy|no\s+puedo\s+ir|bajame|borrame|sacame\s+de\s+la\s+lista|no\s+llego)[\s!.]*$/i;
@@ -121,6 +133,24 @@ async function ejecutarInscripcionDesdeGrupo(params: {
   let posicionPrevio = 1;
   let estadoPagoPrevio = 'pendiente';
 
+  const activeGroupId =
+    env.GRUPO_PERMITIDO_JID ?? (await getActiveGroupJid()) ?? ctx.remoteJid;
+
+  const jugadorIdsEnPartido = new Set<string>();
+  const phonesEnPartido = new Set<string>();
+  const lidsEnPartido = new Set<string>();
+  for (const insc of partido.inscripciones) {
+    jugadorIdsEnPartido.add(insc.jugador_id);
+    if (
+      !insc.jugador.telefono.startsWith('invitado_') &&
+      !insc.jugador.telefono.startsWith('lid_')
+    ) {
+      phonesEnPartido.add(normalizarTelefono(insc.jugador.telefono));
+    }
+    const lid = normalizarLid(insc.jugador.whatsapp_lid);
+    if (lid) lidsEnPartido.add(lid);
+  }
+
   // 1. Anotar al remitente si corresponde
   if (params.incluirRemitente) {
     const resSelf = await inscribirJugador({
@@ -129,7 +159,14 @@ async function ejecutarInscripcionDesdeGrupo(params: {
       whatsappLid: ctx.whatsappLid,
       nombre: senderName,
       nombreExplicit: Boolean(params.nombreRemitenteExplicito),
+      anotadoPor: null,
     });
+    jugadorIdsEnPartido.add(resSelf.inscripcion.jugador_id);
+    if (ctx.telefono) phonesEnPartido.add(normalizarTelefono(ctx.telefono));
+    if (ctx.whatsappLid) {
+      const lidNorm = normalizarLid(ctx.whatsappLid);
+      if (lidNorm) lidsEnPartido.add(lidNorm);
+    }
 
     if (!resSelf.yaEstabaInscripto) {
       anotadosNuevos.push({
@@ -153,21 +190,41 @@ async function ejecutarInscripcionDesdeGrupo(params: {
     : Math.max(invitadosNombres.length, Math.max(1, params.cantidadTotal));
 
   for (let i = 0; i < cuposAdicionales; i++) {
-    const nombreInv = invitadosNombres[i] || `Amigo ${i + 1}`;
-    const label = `${nombreInv} (inv. ${senderName})`;
-    const guestPhone = `invitado_${Date.now()}_${i + 1}`;
-
-    const resInv = await inscribirJugador({
-      partidoId: partido.id,
-      telefono: guestPhone,
-      nombre: label,
-      nombreExplicit: true,
-    });
-
-    anotadosNuevos.push({
-      nombre: nombreInv,
-      posicion: resInv.posicion,
-    });
+    const nombreInv = invitadosNombres[i];
+    if (nombreInv) {
+      const { resultado, dmEnviadoAlJugador } =
+        await inscribirTerceroConResolucion({
+          partidoId: partido.id,
+          nombre: nombreInv,
+          anotadoPor: senderName,
+          activeGroupId,
+          jugadorIdsEnPartido,
+          phonesEnPartido,
+          lidsEnPartido,
+          sendTrackedMessage: ctx.sendTrackedMessage,
+        });
+      if (!dmEnviadoAlJugador) {
+        anotadosNuevos.push({
+          nombre: nombreInv,
+          posicion: resultado.posicion,
+        });
+      }
+    } else {
+      const label = `Amigo ${i + 1}`;
+      const guestPhone = `invitado_${Date.now()}_${randomUUID().slice(0, 6)}`;
+      const resInv = await inscribirJugador({
+        partidoId: partido.id,
+        telefono: guestPhone,
+        nombre: label,
+        nombreExplicit: true,
+        anotadoPor: senderName,
+      });
+      jugadorIdsEnPartido.add(resInv.inscripcion.jugador_id);
+      anotadosNuevos.push({
+        nombre: label,
+        posicion: resInv.posicion,
+      });
+    }
   }
 
   // Reaccionar con ⚽ en el grupo (silencioso, sin reenviar ni pisar la conversación)
@@ -285,29 +342,56 @@ export async function handleMensajeNaturalGrupo(
     return true;
   }
 
-  // 3. "estoy Mati", "anotalo a Tincho"
-  const matchNombre = texto.match(ASISTENCIA_CON_NOMBRE_REGEX);
-  if (matchNombre) {
-    const nombreCapturado = (matchNombre[1] || matchNombre[2] || '').trim();
-    const esAnoteTercero = /^(?:anot[aá](?:lo)?|sum[aá](?:lo)?)\s+a\b/i.test(texto);
+  // 2B. Remitente + acompañantes nombrados ("voy con Lucas y Tincho", "llevo a Santi")
+  const matchConAcomp = texto.match(ASISTENCIA_CON_ACOMPANANTES_REGEX);
+  if (matchConAcomp?.[1]) {
+    const nombres = matchConAcomp[1]
+      .split(/\s*(?:,|y|e|\+)\s*/i)
+      .map((s) => s.replace(/^(?:a\s+|al\s+|mi\s+amigo\s+)/i, '').trim())
+      .filter((s) => s.length >= 2 && !/^(?:un|una|dos|tres|cuatro|cinco|\d+)\s*$/i.test(s));
 
-    if (esAnoteTercero && nombreCapturado) {
+    if (nombres.length > 0) {
       await ejecutarInscripcionDesdeGrupo({
         ctx,
-        incluirRemitente: false,
-        cantidadTotal: 1,
-        nombresInvitados: [nombreCapturado],
+        incluirRemitente: true,
+        cantidadTotal: 1 + nombres.length,
+        nombresInvitados: nombres,
       });
       return true;
     }
+  }
 
-    await ejecutarInscripcionDesdeGrupo({
-      ctx,
-      incluirRemitente: true,
-      cantidadTotal: 1,
-      nombreRemitenteExplicito: nombreCapturado,
-    });
-    return true;
+  // 3. "estoy Mati", "anotalo a Tincho" o "anotalo a Tincho y Lucas"
+  const matchNombre = texto.match(ASISTENCIA_CON_NOMBRE_REGEX);
+  if (matchNombre) {
+    const rawSelf = matchNombre[1]?.trim();
+    const rawTercero = matchNombre[2]?.trim();
+
+    if (rawTercero) {
+      const nombresTerceros = rawTercero
+        .split(/\s*(?:,|y|e)\s*/i)
+        .map((s) => s.replace(/^a\s+/i, '').trim())
+        .filter((s) => s.length >= 2);
+      if (nombresTerceros.length > 0) {
+        await ejecutarInscripcionDesdeGrupo({
+          ctx,
+          incluirRemitente: false,
+          cantidadTotal: nombresTerceros.length,
+          nombresInvitados: nombresTerceros,
+        });
+        return true;
+      }
+    }
+
+    if (rawSelf) {
+      await ejecutarInscripcionDesdeGrupo({
+        ctx,
+        incluirRemitente: true,
+        cantidadTotal: 1,
+        nombreRemitenteExplicito: rawSelf,
+      });
+      return true;
+    }
   }
 
   // 4. Bajas directas ("me bajo", "no voy", "no puedo ir")

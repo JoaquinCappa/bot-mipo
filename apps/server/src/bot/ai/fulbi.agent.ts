@@ -323,8 +323,9 @@ ${contextoPrivado}`;
           const resInv = await inscribirJugador({
             partidoId: res.partido.id,
             telefono: `invitado_${Date.now()}_${i + 1}`,
-            nombre: `${nomInv} (inv. ${res.inscripcion.jugador.nombre})`,
+            nombre: nomInv,
             nombreExplicit: true,
+            anotadoPor: res.inscripcion.jugador.nombre,
           });
           nuevosAnotados.push(nomInv);
           ultimoPartido = resInv.partido;

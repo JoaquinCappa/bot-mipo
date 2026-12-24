@@ -76,6 +76,7 @@ export function parsearAnuncioPartido(
   const precioPatrones = [
     /(?:\ba\s+\$?\s*|\$\s*)(\d{1,3}(?:\.\d{3})+|\d{4,6})(?:\s*(?:pesos|ars|c\/u|por\s+jugador|p\/j|cada\s+uno))?\b/i,
     /\b(\d{1,3}(?:\.\d{3})+|\d{4,6})\s*(?:pesos|ars|c\/u|por\s+jugador|p\/j|cada\s+uno)\b/i,
+    /\b(\d{1,3}(?:\.\d{3})+|\d{4,6})\s*$/,
   ];
 
   for (const regex of precioPatrones) {

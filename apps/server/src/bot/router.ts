@@ -21,6 +21,7 @@ import {
   recordChatMessage,
 } from './context/chat-context.js';
 import {
+  observeGroupParticipant,
   registerLidMapping,
   resolveKnownName,
   resolvePhoneFromLid,
@@ -37,7 +38,10 @@ import {
   extraerAdjuntoComprobante,
   handleComprobantePrivado,
 } from './handlers/comprobante.handler.js';
-import { handleListaPegadaEnGrupo } from './handlers/lista-grupo.handler.js';
+import {
+  handleListaPegadaEnGrupo,
+  parsearListaNumeradaGrupo,
+} from './handlers/lista-grupo.handler.js';
 import {
   crearPartidoDesdeAnuncioWhatsApp,
   parsearAnuncioPartido,
@@ -219,6 +223,12 @@ export async function dispatchIncomingMessage(params: {
 
   // Registrar el grupo activo solo si todavía no hay uno fijado, y guardar el mensaje en la memoria de contexto
   if (identidad.isGroup) {
+    observeGroupParticipant({
+      groupId: identidad.remoteJid,
+      phone: identidad.telefono,
+      lid: identidad.whatsappLid,
+      pushName: pushNameResuelto,
+    });
     const yaHayGrupo = await getActiveGroupJid();
     if (!yaHayGrupo) {
       await setActiveGroupJid(identidad.remoteJid);
@@ -262,13 +272,19 @@ export async function dispatchIncomingMessage(params: {
 
   // 0A. Creación automática de partido cuando Mi Potrero anuncia un turno en el grupo
   const esComandoCrear = /^!crear\s+/i.test(texto);
+  const contieneListaNumerada =
+    identidad.isGroup && texto.includes('\n') && parsearListaNumeradaGrupo(texto).esLista;
   if (
     esDeMiPotrero &&
     texto.length >= 12 &&
     (esComandoCrear || (identidad.isGroup && !texto.startsWith('!')))
   ) {
     const anuncio = parsearAnuncioPartido(texto, esComandoCrear);
-    if (anuncio) {
+    const partidoYaAbierto = contieneListaNumerada
+      ? await obtenerPartidoActivoDetalle().catch(() => null)
+      : null;
+
+    if (anuncio && !partidoYaAbierto) {
       try {
         const respuestaPartidoCreado =
           await crearPartidoDesdeAnuncioWhatsApp(anuncio);

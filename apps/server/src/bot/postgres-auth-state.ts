@@ -60,9 +60,44 @@ export async function clearPostgresAuthState(): Promise<void> {
 }
 
 const ACTIVE_GROUP_KEY = 'sys:active_group_jid';
+let cachedActiveGroupJid: string | null = null;
+
+export function getCachedActiveGroupJid(): string | null {
+  return cachedActiveGroupJid;
+}
+
+export async function readKvJson<T>(key: string): Promise<T | null> {
+  try {
+    await ensureAuthKvTable();
+    const rows = await prisma.$queryRaw<Array<{ value: string }>>`
+      SELECT value FROM _sys_kv_store WHERE key = ${key} LIMIT 1
+    `;
+    const raw = rows[0]?.value;
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeKvJson(key: string, data: unknown): Promise<void> {
+  try {
+    await ensureAuthKvTable();
+    const serialized = JSON.stringify(data);
+    await prisma.$executeRaw`
+      INSERT INTO _sys_kv_store (key, value, updated_at)
+      VALUES (${key}, ${serialized}, NOW())
+      ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value,
+            updated_at = NOW()
+    `;
+  } catch (err) {
+    console.error(`[SysKV] Error guardando ${key}:`, err);
+  }
+}
 
 export async function setActiveGroupJid(groupJid: string): Promise<void> {
   if (!groupJid.endsWith('@g.us')) return;
+  cachedActiveGroupJid = groupJid;
   try {
     await ensureAuthKvTable();
     await prisma.$executeRaw`
@@ -83,9 +118,10 @@ export async function getActiveGroupJid(): Promise<string | null> {
     const rows = await prisma.$queryRaw<Array<{ value: string }>>`
       SELECT value FROM _sys_kv_store WHERE key = ${ACTIVE_GROUP_KEY} LIMIT 1
     `;
-    return rows[0]?.value ?? null;
+    cachedActiveGroupJid = rows[0]?.value ?? null;
+    return cachedActiveGroupJid;
   } catch {
-    return null;
+    return cachedActiveGroupJid;
   }
 }
 
