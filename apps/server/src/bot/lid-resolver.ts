@@ -420,8 +420,9 @@ export function isPlayerInGroup(params: {
     }
   }
 
-  // Si WhatsApp todavía no entregó los nombres de contacto del grupo, no marcar falso negativo
-  if (namedRecords.length === 0) {
+  // Si WhatsApp todavía expuso muy pocos nombres del grupo (ej. privacidad de contactos), no afirmar falso negativo
+  const minNamedRequired = Math.min(5, Math.ceil(idx.records.length * 0.2));
+  if (namedRecords.length < minNamedRequired) {
     return null;
   }
 
