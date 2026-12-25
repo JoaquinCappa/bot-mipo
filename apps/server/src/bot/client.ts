@@ -19,6 +19,7 @@ import {
   ingestContacts,
   ingestGroupsMetadata,
   loadContactsCache,
+  resolveKnownName,
   resolvePhoneFromLid,
   type GroupSummaryDTO,
 } from './lid-resolver.js';
@@ -38,6 +39,8 @@ import {
   handleListaPegadaEnGrupo,
   parsearListaNumeradaGrupo,
 } from './handlers/lista-grupo.handler.js';
+import { extraerAdjuntoComprobante } from './handlers/comprobante.handler.js';
+import { iniciarSchedulerAuditoriaPagosDiaria } from './jobs/auditar-pagos-privados.job.js';
 
 const logger = pino({ level: 'warn' });
 
@@ -326,35 +329,73 @@ export async function startWhatsAppBot(): Promise<void> {
       );
 
       let syncedGroupMsgs = 0;
+      let syncedDmMsgs = 0;
       const latestListByGroup = new Map<string, WAMessage>();
 
       for (const m of ordered) {
         const jid = m.key?.remoteJid;
-        if (!jid || !jid.endsWith('@g.us') || !m.message) continue;
+        if (!jid || jid.endsWith('@broadcast') || jid === 'status@broadcast' || !m.message) {
+          continue;
+        }
         const txt = extraerTextoMensaje(m);
-        if (!txt) continue;
 
-        const ident = resolverIdentidadRemitente(m, botState.phoneNumber);
-        await recordChatMessage(jid, {
-          senderName:
-            m.pushName?.trim() ||
-            ident?.telefono ||
-            (m.key.fromMe ? 'Mi Potrero' : 'Jugador'),
-          telefono: ident?.telefono ?? null,
-          isFromBot: false,
-          isFromAdmin: Boolean(m.key.fromMe),
-          text: txt,
-        });
-        syncedGroupMsgs++;
+        if (jid.endsWith('@g.us')) {
+          if (!txt) continue;
+          const ident = resolverIdentidadRemitente(m, botState.phoneNumber);
+          await recordChatMessage(jid, {
+            senderName:
+              m.pushName?.trim() ||
+              ident?.telefono ||
+              (m.key.fromMe ? 'Mi Potrero' : 'Jugador'),
+            telefono: ident?.telefono ?? null,
+            isFromBot: false,
+            isFromAdmin: Boolean(m.key.fromMe),
+            text: txt,
+          });
+          syncedGroupMsgs++;
 
-        if (parsearListaNumeradaGrupo(txt).esLista) {
-          latestListByGroup.set(jid, m);
+          if (parsearListaNumeradaGrupo(txt).esLista) {
+            latestListByGroup.set(jid, m);
+          }
+        } else {
+          // Sincronizar también mensajes privados de texto o comprobantes para auditoría de señas
+          const adj = extraerAdjuntoComprobante(m);
+          if (!txt && !adj) continue;
+          const ident = resolverIdentidadRemitente(m, botState.phoneNumber);
+          if (!ident) continue;
+
+          const dmKey = ident.telefono || ident.whatsappLid || ident.remoteJid;
+          const ownClean = botState.phoneNumber
+            ? normalizarTelefono(botState.phoneNumber)
+            : '';
+          if (ownClean && normalizarTelefono(dmKey) === ownClean) continue;
+
+          const enviadoPorAdminEnPrivado = Boolean(m.key.fromMe);
+          const textGuardar = txt
+            ? adj
+              ? `${txt} [Adjunto comprobante imagen/PDF]`
+              : txt
+            : '[Adjunto comprobante imagen/PDF]';
+
+          await recordChatMessage(dmKey, {
+            senderName: enviadoPorAdminEnPrivado
+              ? 'Mi Potrero (Admin humano)'
+              : m.pushName?.trim() ||
+                resolveKnownName(ident.telefono, ident.whatsappLid) ||
+                ident.telefono ||
+                'Jugador',
+            telefono: ident.telefono,
+            isFromBot: false,
+            isFromAdmin: enviadoPorAdminEnPrivado,
+            text: textGuardar,
+          });
+          syncedDmMsgs++;
         }
       }
 
       pushDebugEvent({
         event: 'messaging-history.set',
-        note: `Synced ${syncedGroupMsgs} group msgs, ${latestListByGroup.size} lists`,
+        note: `Synced ${syncedGroupMsgs} group msgs, ${syncedDmMsgs} DM msgs, ${latestListByGroup.size} lists`,
       });
 
       // Si el grupo activo tenía una lista reciente antes de escanear el QR, sincronizarla silenciosamente
@@ -423,6 +464,8 @@ export async function startWhatsAppBot(): Promise<void> {
             await setActiveGroupJid(groups[0]!.id);
           }
         });
+
+        iniciarSchedulerAuditoriaPagosDiaria(() => botState.phoneNumber);
       }
 
       if (connection === 'close') {
@@ -487,9 +530,16 @@ export async function startWhatsAppBot(): Promise<void> {
         if (!msg.message || !msg.key?.id || !remoteJid) continue;
         if (type !== 'notify' && type !== 'append') continue;
 
+        let historicalOnly = false;
         if (type === 'append') {
           const ts = Number(msg.messageTimestamp || 0);
-          if (!ts || ahoraSec - ts > 180) continue;
+          const ageSec = ts ? ahoraSec - ts : Infinity;
+          if (remoteJid.endsWith('@g.us')) {
+            if (ageSec > 180) continue;
+          } else {
+            if (ageSec > 72 * 3600) continue;
+            historicalOnly = ageSec > 180;
+          }
         }
 
         if (sentMessageIds.has(msg.key.id) || processedMessageIds.has(msg.key.id)) {
@@ -504,6 +554,7 @@ export async function startWhatsAppBot(): Promise<void> {
             logger,
             ownPhone: botState.phoneNumber,
             sendTrackedMessage,
+            historicalOnly,
           });
         });
       }

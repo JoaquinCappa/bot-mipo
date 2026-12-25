@@ -89,6 +89,17 @@ export const api = {
         timestampIso: string;
       }>;
     }>('bot/debug'),
+  auditarPagosPrivados: () =>
+    apiFetch<{
+      chatsEscaneados: number;
+      autoConfirmados: Array<{ nombre: string; motivo: string }>;
+      marcadosPorRevisar: Array<{ nombre: string; detalle: string }>;
+      pendientesTotal: number;
+      pagadosTotal: number;
+      cuposTotales: number;
+    }>('bot/auditar-pagos', {
+      method: 'POST',
+    }),
 
   listarPartidos: () => apiFetch<PartidoDTO[]>('partidos'),
   obtenerPartido: (id: string) => apiFetch<PartidoDetalleDTO>(`partidos/${id}`),

@@ -42,8 +42,26 @@ export default function PartidosDashboardPage() {
   const [modalImportarOpen, setModalImportarOpen] = useState(false);
   const [textoImportar, setTextoImportar] = useState('');
   const [importando, setImportando] = useState(false);
+  const [auditandoPagos, setAuditandoPagos] = useState(false);
+  const [auditMensaje, setAuditMensaje] = useState<string | null>(null);
   const [listaCopiada, setListaCopiada] = useState(false);
   const [escalaciones, setEscalaciones] = useState<EscalacionDTO[]>([]);
+
+  async function handleAuditarPagos() {
+    setAuditandoPagos(true);
+    setAuditMensaje(null);
+    try {
+      const r = await api.auditarPagosPrivados();
+      setAuditMensaje(
+        `Revisión completa: ${r.chatsEscaneados} chats revisados · ${r.autoConfirmados.length} confirmados por tu "joya" · ${r.marcadosPorRevisar.length} esperando tu ok · Pagados: ${r.pagadosTotal}/${r.cuposTotales}`
+      );
+      await cargarListadoYDetalle(selectedId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Error auditando señas');
+    } finally {
+      setAuditandoPagos(false);
+    }
+  }
 
   async function handleImportarLista(e: React.FormEvent) {
     e.preventDefault();
@@ -285,6 +303,19 @@ export default function PartidosDashboardPage() {
         </div>
       )}
 
+      {auditMensaje && (
+        <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800 flex items-center justify-between gap-2">
+          <span>{auditMensaje}</span>
+          <button
+            type="button"
+            onClick={() => setAuditMensaje(null)}
+            className="text-emerald-700 font-bold hover:underline"
+          >
+            Cerrar
+          </button>
+        </div>
+      )}
+
       {/* Alertas de conversaciones que Fulbi derivó a los organizadores */}
       {escalaciones.length > 0 && (
         <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 shadow-sm space-y-2.5">
@@ -403,6 +434,17 @@ export default function PartidosDashboardPage() {
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold px-3.5 py-2 text-xs transition-colors"
               >
                 Pegar lista del grupo
+              </button>
+            )}
+
+            {(detalle.estado === 'abierto' || detalle.estado === 'completo') && (
+              <button
+                type="button"
+                disabled={auditandoPagos}
+                onClick={handleAuditarPagos}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold px-3.5 py-2 text-xs transition-colors disabled:opacity-60"
+              >
+                {auditandoPagos ? 'Revisando...' : 'Revisar señas en privados'}
               </button>
             )}
 

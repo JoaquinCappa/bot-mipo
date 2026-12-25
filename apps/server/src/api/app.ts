@@ -14,6 +14,7 @@ import {
   refreshGroupsFromWhatsApp,
 } from '../bot/client.js';
 import { getRecentChatContext } from '../bot/context/chat-context.js';
+import { auditarPagosPrivados } from '../bot/jobs/auditar-pagos-privados.job.js';
 import {
   getActiveGroupJid,
   listEscalacionesHumanas,
@@ -118,6 +119,20 @@ export function createApp() {
           groupContext,
         },
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/bot/auditar-pagos', async (_req, res, next) => {
+    try {
+      const status = await getBotStatus();
+      const resultado = await auditarPagosPrivados({
+        notificarAdmin: Boolean(status.connected),
+        origin: 'manual',
+        ownPhone: status.phoneNumber,
+      });
+      res.json({ data: resultado });
     } catch (err) {
       next(err);
     }

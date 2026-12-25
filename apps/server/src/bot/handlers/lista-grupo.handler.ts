@@ -11,6 +11,7 @@ import {
 import {
   darDeBajaInscripcion,
   inscribirJugador,
+  revisarPagoInscripcion,
   type ResultadoInscripcion,
 } from '../../modules/inscripciones/inscripciones.service.js';
 import {
@@ -75,14 +76,18 @@ export function limpiarNombreSlot(raw: string): string | null {
   return s;
 }
 
+export function tieneMarcaPagoEnLinea(raw: string): boolean {
+  return /(?:✅|✔️|☑️|💰|\b(?:se[ñn]ado|pagado|confirmado)\b)/i.test(raw);
+}
+
 export function parsearListaNumeradaGrupo(texto: string): {
   esLista: boolean;
   totalLineasNumeradas: number;
-  ocupados: Array<{ slot: number; nombre: string; norm: string }>;
+  ocupados: Array<{ slot: number; nombre: string; norm: string; senado: boolean }>;
 } {
   const lineas = texto.split(/\r?\n/);
   const numerosVistos = new Set<number>();
-  const ocupados: Array<{ slot: number; nombre: string; norm: string }> = [];
+  const ocupados: Array<{ slot: number; nombre: string; norm: string; senado: boolean }> = [];
 
   // Soporta "1-santi", "2 jhoan", "3. Daniel", "4) Alejo", "5: Nico", "1️⃣ Mati", o casilleros vacíos ("11-", "12 ")
   const lineRegex = /^\s*(\d{1,2})(?:\s*[\.\-\)\:]+\s*(.*)|\s+(.*)|\s*$)$/;
@@ -99,12 +104,14 @@ export function parsearListaNumeradaGrupo(texto: string): {
 
     numerosVistos.add(slot);
     const rawNombre = (match[2] ?? match[3] ?? '').trim();
+    const senado = tieneMarcaPagoEnLinea(rawNombre);
     const nombreLimpio = limpiarNombreSlot(rawNombre);
     if (nombreLimpio) {
       ocupados.push({
         slot,
         nombre: nombreLimpio,
         norm: normalizarNombreComparacion(nombreLimpio),
+        senado,
       });
     }
   }
@@ -292,30 +299,34 @@ export async function importarListaManualEnPartido(params: {
   anotadoPor?: string;
 }): Promise<{ cargados: number; partido: PartidoDetalleDTO }> {
   const parsed = parsearListaNumeradaGrupo(params.texto);
-  const nombres =
+  const items: Array<{ nombre: string; senado: boolean }> =
     parsed.ocupados.length > 0
-      ? parsed.ocupados.map((o) => o.nombre)
+      ? parsed.ocupados.map((o) => ({ nombre: o.nombre, senado: o.senado }))
       : params.texto
           .split(/\r?\n/)
-          .map((l) =>
-            limpiarNombreSlot(
-              l
-                .replace(/[\uFE0F\u20E3]/g, '. ')
-                .replace(/^\s*\d{1,2}(?:\s*[\.\-\)\:]+\s*|\s+)/, '')
-                .trim()
-            )
-          )
-          .filter((n): n is string => Boolean(n && n.length >= 2));
+          .map((l) => {
+            const cleanLine = l
+              .replace(/[\uFE0F\u20E3]/g, '. ')
+              .replace(/^\s*\d{1,2}(?:\s*[\.\-\)\:]+\s*|\s+)/, '')
+              .trim();
+            const nombre = limpiarNombreSlot(cleanLine);
+            return nombre
+              ? { nombre, senado: tieneMarcaPagoEnLinea(cleanLine) }
+              : null;
+          })
+          .filter((n): n is { nombre: string; senado: boolean } =>
+            Boolean(n && n.nombre.length >= 2)
+          );
 
   const [partidoInicial, activeGroupId] = await Promise.all([
     obtenerPartidoDetalle(params.partidoId),
     getActiveGroupJid(),
   ]);
 
-  if (nombres.length > partidoInicial.cupos && nombres.length <= 30) {
+  if (items.length > partidoInicial.cupos && items.length <= 30) {
     await prisma.partido.update({
       where: { id: params.partidoId },
-      data: { cupos: nombres.length, estado: 'completo' },
+      data: { cupos: items.length, estado: 'completo' },
     });
   }
 
@@ -323,32 +334,47 @@ export async function importarListaManualEnPartido(params: {
     buildPartidoTrackerSets(partidoInicial);
 
   const existentesNoMatcheados = partidoInicial.inscripciones.map((insc) => ({
+    insc,
     norm: normalizarNombreComparacion(insc.jugador.nombre),
     matched: false,
   }));
 
-  const porAnotar: string[] = [];
-  for (const nom of nombres) {
-    const norm = normalizarNombreComparacion(nom);
+  const porAnotar: Array<{ nombre: string; senado: boolean }> = [];
+  for (const item of items) {
+    const norm = normalizarNombreComparacion(item.nombre);
     const yaExiste = existentesNoMatcheados.find((e) => !e.matched && e.norm === norm);
     if (yaExiste) {
       yaExiste.matched = true;
+      if (item.senado && yaExiste.insc.estado_pago !== 'pagado') {
+        await revisarPagoInscripcion(
+          yaExiste.insc.id,
+          { accion: 'aprobar' },
+          { silentPlayerNotify: true }
+        );
+      }
     } else {
-      porAnotar.push(nom);
+      porAnotar.push(item);
     }
   }
 
   let cargados = 0;
-  for (const nom of porAnotar) {
-    await inscribirTerceroConResolucion({
+  for (const item of porAnotar) {
+    const { resultado } = await inscribirTerceroConResolucion({
       partidoId: params.partidoId,
-      nombre: nom,
+      nombre: item.nombre,
       anotadoPor: params.anotadoPor ?? 'Mi Potrero',
       activeGroupId: env.GRUPO_PERMITIDO_JID ?? activeGroupId,
       jugadorIdsEnPartido,
       phonesEnPartido,
       lidsEnPartido,
     });
+    if (item.senado && resultado.inscripcion.estado_pago !== 'pagado') {
+      await revisarPagoInscripcion(
+        resultado.inscripcion.id,
+        { accion: 'aprobar' },
+        { silentPlayerNotify: true }
+      );
+    }
     cargados++;
   }
 
@@ -392,7 +418,13 @@ export async function handleListaPegadaEnGrupo(params: {
     matched: false,
   }));
 
-  const nuevosEnLista: Array<{ slot: number; nombre: string; norm: string }> = [];
+  const nuevosEnLista: Array<{
+    slot: number;
+    nombre: string;
+    norm: string;
+    senado: boolean;
+  }> = [];
+  let confirmadosDesdeLista = 0;
 
   for (const item of parsed.ocupados) {
     const found = existentesNoMatcheados.find(
@@ -400,6 +432,18 @@ export async function handleListaPegadaEnGrupo(params: {
     );
     if (found) {
       found.matched = true;
+      if (
+        params.msg.key.fromMe &&
+        item.senado &&
+        found.insc.estado_pago !== 'pagado'
+      ) {
+        await revisarPagoInscripcion(
+          found.insc.id,
+          { accion: 'aprobar' },
+          { silentPlayerNotify: true }
+        );
+        confirmadosDesdeLista++;
+      }
     } else {
       nuevosEnLista.push(item);
     }
@@ -409,8 +453,17 @@ export async function handleListaPegadaEnGrupo(params: {
     .filter((e) => !e.matched)
     .map((e) => e.insc);
 
-  // Si la lista pegada es idéntica a la actual, no hacer nada
+  // Si la lista pegada no trajo altas ni bajas nuevas (más allá de tildes ✅), salir silencioso
   if (nuevosEnLista.length === 0 && faltantesEnLista.length === 0) {
+    if (confirmadosDesdeLista > 0) {
+      try {
+        await params.sock.sendMessage(params.remoteJid, {
+          react: { text: '✅', key: params.msg.key },
+        });
+      } catch {
+        // Ignorar
+      }
+    }
     return true;
   }
 
@@ -525,6 +578,18 @@ export async function handleListaPegadaEnGrupo(params: {
       lidsEnPartido,
       sendTrackedMessage: params.sendTrackedMessage,
     });
+
+    if (
+      params.msg.key.fromMe &&
+      nuevo.senado &&
+      resultado.inscripcion.estado_pago !== 'pagado'
+    ) {
+      await revisarPagoInscripcion(
+        resultado.inscripcion.id,
+        { accion: 'aprobar' },
+        { silentPlayerNotify: true }
+      );
+    }
 
     nombresCargados.push(
       `*${resultado.inscripcion.jugador.nombre}* (#${resultado.posicion}/${resultado.cuposTotales})`

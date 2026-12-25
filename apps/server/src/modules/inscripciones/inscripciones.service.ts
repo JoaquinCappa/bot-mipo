@@ -656,7 +656,8 @@ export async function registrarComprobanteDesdeChatPrivado(params: {
 
 export async function revisarPagoInscripcion(
   inscripcionId: string,
-  input: ReviewPagoInput
+  input: ReviewPagoInput,
+  options?: { silentPlayerNotify?: boolean }
 ): Promise<InscripcionDTO> {
   const existente = await prisma.inscripcion.findUnique({
     where: { id: inscripcionId },
@@ -682,7 +683,7 @@ export async function revisarPagoInscripcion(
   const restoCancha = Math.max(0, Number(existente.partido.precio_jugador) - env.MONTO_SENA);
   const restoTexto = formatearMonedaARS(restoCancha);
 
-  if (input.accion === 'aprobar') {
+  if (input.accion === 'aprobar' && !options?.silentPlayerNotify) {
     await notifyPlayerWhatsApp({
       telefono: existente.jugador.telefono,
       whatsappLid: existente.jugador.whatsapp_lid,
@@ -696,7 +697,7 @@ export async function revisarPagoInscripcion(
         .filter(Boolean)
         .join('\n'),
     });
-  } else {
+  } else if (input.accion === 'rechazar' && !options?.silentPlayerNotify) {
     const motivoStr = input.motivo ? `\n📌 *Motivo:* _${input.motivo}_` : '';
     await notifyPlayerWhatsApp({
       telefono: existente.jugador.telefono,

@@ -47,6 +47,10 @@ import {
   parsearAnuncioPartido,
 } from './handlers/anuncio-partido.handler.js';
 import { handleMensajeNaturalGrupo } from './handlers/grupo-inteligente.handler.js';
+import {
+  auditarPagosPrivados,
+  intentarConfirmarPagoPorAdminEnPrivado,
+} from './jobs/auditar-pagos-privados.job.js';
 import { handleConversacionPrivadaInteligente } from './handlers/conversacion-privada.handler.js';
 import { obtenerPartidoActivoDetalle } from '../modules/partidos/partidos.service.js';
 import { formatearMensajePartido } from './templates/messages.js';
@@ -176,8 +180,9 @@ export async function dispatchIncomingMessage(params: {
   logger: Logger;
   ownPhone: string | null;
   sendTrackedMessage: (jid: string, text: string, quoted?: WAMessage) => Promise<void>;
+  historicalOnly?: boolean;
 }): Promise<void> {
-  const { sock, msg, logger, ownPhone, sendTrackedMessage } = params;
+  const { sock, msg, logger, ownPhone, sendTrackedMessage, historicalOnly } = params;
 
   const identidad = resolverIdentidadRemitente(msg, ownPhone);
   if (!identidad) return;
@@ -245,9 +250,19 @@ export async function dispatchIncomingMessage(params: {
         text: textoParaContexto,
       });
     }
-  } else if (texto) {
+  }
+
+  const adjuntoDm = !identidad.isGroup ? extraerAdjuntoComprobante(msg) : null;
+
+  if (!identidad.isGroup && (texto || adjuntoDm)) {
     const dmKey = identidad.telefono || identidad.whatsappLid || identidad.remoteJid;
     const enviadoPorAdminEnPrivado = Boolean(msg.key.fromMe) && !isSelfChat;
+    const textoGuardarDm = texto
+      ? adjuntoDm
+        ? `${textoParaContexto} [Adjunto comprobante imagen/PDF]`
+        : textoParaContexto
+      : '[Adjunto comprobante imagen/PDF]';
+
     await recordChatMessage(dmKey, {
       senderName: enviadoPorAdminEnPrivado
         ? 'Mi Potrero (Admin humano)'
@@ -255,12 +270,13 @@ export async function dispatchIncomingMessage(params: {
       telefono: identidad.telefono,
       isFromBot: false,
       isFromAdmin: enviadoPorAdminEnPrivado,
-      text: textoParaContexto,
+      text: textoGuardarDm,
     });
 
     // Si el admin ya le mandó manualmente el alias o pidió seña por privado, marcarlo como ya notificado para que Fulbi no lo mande de vuelta
     if (
       enviadoPorAdminEnPrivado &&
+      texto &&
       /\b(?:mi\.potrero|alias|se[ñn]a|transfer|comprobante)\b/i.test(texto)
     ) {
       const partidoActivo = await obtenerPartidoActivoDetalle().catch(() => null);
@@ -268,6 +284,45 @@ export async function dispatchIncomingMessage(params: {
         await incrementSenaNotifiedCount(partidoActivo.id, dmKey, 1);
       }
     }
+
+    // Si el admin respondió "joya", "listo", "recibido", "✅", etc. en privado tras comprobante/seña, confirmar el pago automáticamente
+    if (enviadoPorAdminEnPrivado && texto) {
+      const confirmRes = await intentarConfirmarPagoPorAdminEnPrivado({
+        dmKey,
+        telefono: identidad.telefono,
+        whatsappLid: identidad.whatsappLid,
+        pushName: pushNameResuelto,
+        textoAdmin: texto,
+      }).catch(() => ({ confirmado: false }));
+
+      if (confirmRes.confirmado && !historicalOnly) {
+        await sock
+          .sendMessage(identidad.remoteJid, {
+            react: { text: '✅', key: msg.key },
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  // En mensajes históricos diferidos (>3m al reconectar), solo guardar contexto y confirmar "joya" sin enviar respuestas tardías
+  if (historicalOnly) {
+    return;
+  }
+
+  // Comando interno rápido del admin en self-chat para revisar señas en privados al instante
+  if (isSelfChat && /^!auditar\b/i.test(texto)) {
+    const res = await auditarPagosPrivados({
+      notificarAdmin: false,
+      origin: 'manual',
+      ownPhone,
+    });
+    await sendTrackedMessage(
+      identidad.remoteJid,
+      `🔎 *Revisión de señas en privados*\n• Chats escaneados: *${res.chatsEscaneados}*\n• Confirmados ahora por tu "joya": *${res.autoConfirmados.length}*\n• Esperando tu ok: *${res.marcadosPorRevisar.length}*\n• Faltan señar: *${res.pendientesTotal}* (Pagados: *${res.pagadosTotal}/${res.cuposTotales}*)`,
+      msg
+    );
+    return;
   }
 
   // 0A. Creación automática de partido cuando Mi Potrero anuncia un turno en el grupo
