@@ -6,9 +6,16 @@ import {
 } from '@whiskeysockets/baileys';
 import type { Logger } from 'pino';
 import { prisma } from '../../db/prisma.js';
+import { env } from '../../config/env.js';
 import { buscarJugadorPorIdentidad } from '../../modules/jugadores/jugadores.service.js';
-import { registrarComprobanteDesdeChatPrivado } from '../../modules/inscripciones/inscripciones.service.js';
+import {
+  reclamarSlotInvitadoSiCoincide,
+  registrarComprobanteDesdeChatPrivado,
+} from '../../modules/inscripciones/inscripciones.service.js';
 import { formatearFechaHoraAR } from '../../utils/phone.js';
+import { getRecentChatContext } from '../context/chat-context.js';
+import { isPlayerInGroup } from '../lid-resolver.js';
+import { getActiveGroupJid } from '../postgres-auth-state.js';
 
 export function extraerAdjuntoComprobante(msg: WAMessage): {
   mimeType: string;
@@ -57,14 +64,48 @@ export async function handleComprobantePrivado(params: {
   const adjunto = extraerAdjuntoComprobante(params.msg);
   if (!adjunto) return null;
 
-  // Verificar primero si el remitente es un jugador con inscripción activa para no descargar archivos ajenos
-  const jugador = await buscarJugadorPorIdentidad({
+  // Verificar primero si el remitente es un jugador con inscripción activa (o si su nombre coincide con alguien en la lista)
+  let jugador = await buscarJugadorPorIdentidad({
     telefono: params.telefono,
     whatsappLid: params.whatsappLid,
   });
 
   if (!jugador) {
-    return null; // Ignorar silenciosamente mensajes privados de contactos que no son jugadores
+    const userKey = params.telefono || params.whatsappLid || '';
+    const recentMsgs = userKey ? await getRecentChatContext(userKey, 6) : [];
+    const textCandidates = recentMsgs
+      .filter((m) => !m.isFromBot && !m.isFromAdmin)
+      .map((m) => m.text.trim())
+      .filter((t) => t.length >= 2 && t.length <= 40);
+
+    const claimed = await reclamarSlotInvitadoSiCoincide({
+      telefono: params.telefono,
+      whatsappLid: params.whatsappLid,
+      nombresCandidatos: [params.msg.pushName, ...textCandidates],
+    });
+    if (claimed) {
+      jugador = await buscarJugadorPorIdentidad({
+        telefono: params.telefono,
+        whatsappLid: params.whatsappLid,
+      });
+    } else {
+      const activeGroupId =
+        env.GRUPO_PERMITIDO_JID ?? (await getActiveGroupJid());
+      const enGrupo = isPlayerInGroup({
+        groupId: activeGroupId,
+        telefono: params.telefono || 'lid_unknown',
+        whatsappLid: params.whatsappLid,
+        nombre: params.msg.pushName || '',
+      });
+      if (enGrupo === true || recentMsgs.length > 0) {
+        return `🙌 ¡Recibí tu archivo, *${params.msg.pushName?.trim() || 'crack'}*! Decime con qué *nombre* estás anotado en la lista del partido así lo asocio al toque a tu lugar y queda en revisión ✅.`;
+      }
+      return null; // Ignorar silenciosamente mensajes privados de contactos que no son del grupo ni jugadores
+    }
+  }
+
+  if (!jugador) {
+    return null;
   }
 
   const inscripcionActiva = await prisma.inscripcion.findFirst({

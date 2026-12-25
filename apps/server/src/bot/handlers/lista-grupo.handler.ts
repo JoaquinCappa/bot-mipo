@@ -312,6 +312,13 @@ export async function importarListaManualEnPartido(params: {
     getActiveGroupJid(),
   ]);
 
+  if (nombres.length > partidoInicial.cupos && nombres.length <= 30) {
+    await prisma.partido.update({
+      where: { id: params.partidoId },
+      data: { cupos: nombres.length, estado: 'completo' },
+    });
+  }
+
   const { jugadorIdsEnPartido, phonesEnPartido, lidsEnPartido } =
     buildPartidoTrackerSets(partidoInicial);
 
@@ -365,6 +372,18 @@ export async function handleListaPegadaEnGrupo(params: {
 
   const partido = await obtenerPartidoActivoDetalle();
   if (!partido) return false;
+
+  if (
+    params.msg.key.fromMe &&
+    parsed.ocupados.length > partido.cupos &&
+    parsed.ocupados.length <= 30
+  ) {
+    await prisma.partido.update({
+      where: { id: partido.id },
+      data: { cupos: parsed.ocupados.length, estado: 'completo' },
+    });
+    partido.cupos = parsed.ocupados.length;
+  }
 
   // Emparejar 1 a 1 los nombres de la lista pegada contra los ya inscriptos en la DB
   const existentesNoMatcheados = partido.inscripciones.map((insc) => ({

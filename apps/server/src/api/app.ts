@@ -37,6 +37,7 @@ export function createApp() {
     res.json({
       ok: true,
       service: 'mi-potrero-server',
+      uptimeSeconds: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
     });
   });

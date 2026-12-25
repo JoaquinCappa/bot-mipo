@@ -420,8 +420,8 @@ export function isPlayerInGroup(params: {
     }
   }
 
-  // Si WhatsApp todavía expuso muy pocos nombres del grupo (ej. privacidad de contactos), no afirmar falso negativo
-  const minNamedRequired = Math.min(5, Math.ceil(idx.records.length * 0.2));
+  // Si WhatsApp todavía expuso menos del 40% de los nombres del grupo, no afirmar falso negativo
+  const minNamedRequired = Math.max(10, Math.ceil(idx.records.length * 0.4));
   if (namedRecords.length < minNamedRequired) {
     return null;
   }

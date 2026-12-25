@@ -215,6 +215,10 @@ export async function responderConFulbiGemini(params: {
             .join('\n')
         : '(Todavía no hay anotados)';
 
+    const sinVincular = partido.inscripciones
+      .filter((i) => i.jugador.telefono.startsWith('invitado_'))
+      .map((i) => `${i.jugador.nombre} (#${partido.inscripciones.indexOf(i) + 1})`);
+
     contextoPartido = [
       `- Cancha: ${partido.cancha}`,
       `- Formato: ${partido.formato} (${partido.cupos} cupos totales)`,
@@ -224,6 +228,11 @@ export async function responderConFulbiGemini(params: {
       `- Seña para confirmar lugar: ${senaStr} al alias "${env.ALIAS_PAGO}" (Titular: ${env.TITULAR_CUENTA})`,
       `- Saldo restante a pagar en la cancha: ${formatearMonedaARS(restoCancha)}`,
       `- Lista actual de inscriptos:\n${listaActual}`,
+      ...(sinVincular.length > 0
+        ? [
+            `- Jugadores ya cargados en lista sin WhatsApp vinculado aún: ${sinVincular.join(', ')}. Si el jugador dice alguno de estos nombres ("soy Alejandro", "voy", etc.), llamá a \`anotar_jugador\` con ese nombre para vincular su WhatsApp y verificar su seña sin duplicar cupo.`,
+          ]
+        : []),
     ].join('\n');
   }
 
@@ -306,6 +315,7 @@ ${contextoPrivado}`;
           whatsappLid: params.whatsappLid,
           nombre,
           nombreExplicit: true,
+          claimCandidateNames: [nombre, nombrePush],
         });
 
         const nuevosAnotados: string[] = [];
@@ -353,6 +363,7 @@ ${contextoPrivado}`;
         return {
           ok: true,
           ya_estaba_inscripto: res.yaEstabaInscripto,
+          cupo_vinculado_a_lista: Boolean(res.reclamadoExistente),
           nuevos_anotados: nuevosAnotados,
           sena_total_a_transferir: formatearMonedaARS(
             env.MONTO_SENA * Math.max(1, nuevosAnotados.length)

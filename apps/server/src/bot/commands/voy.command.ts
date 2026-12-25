@@ -21,6 +21,7 @@ export async function handleVoyCommand(ctx: VoyCommandContext): Promise<string> 
     whatsappLid: ctx.whatsappLid,
     nombre: nombreExplicito ?? ctx.pushName,
     nombreExplicit: Boolean(nombreExplicito),
+    claimCandidateNames: [nombreExplicito, ctx.pushName],
   });
 
   const { inscripcion, partido, posicion, cuposTotales, yaEstabaInscripto } = resultado;

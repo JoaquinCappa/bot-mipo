@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { env } from '../../config/env.js';
-import { inscribirJugador } from '../../modules/inscripciones/inscripciones.service.js';
+import {
+  inscribirJugador,
+  reclamarSlotInvitadoSiCoincide,
+} from '../../modules/inscripciones/inscripciones.service.js';
 import { notifyAdminWhatsApp } from '../../modules/notifications/whatsapp.notifier.js';
 import {
   buscarJugadorPorIdentidad,
@@ -160,6 +163,11 @@ async function ejecutarInscripcionDesdeGrupo(params: {
       nombre: senderName,
       nombreExplicit: Boolean(params.nombreRemitenteExplicito),
       anotadoPor: null,
+      claimCandidateNames: [
+        ctx.pushName,
+        params.nombreRemitenteExplicito,
+        senderName,
+      ],
     });
     jugadorIdsEnPartido.add(resSelf.inscripcion.jugador_id);
     if (ctx.telefono) phonesEnPartido.add(normalizarTelefono(ctx.telefono));
@@ -409,6 +417,51 @@ export async function handleMensajeNaturalGrupo(
     const resp = await handlePartidoCommand();
     await ctx.sendTrackedMessage(ctx.remoteJid, resp, ctx.msg);
     return true;
+  }
+
+  // 5B. Confirmación por nombre ("Alejandro", "soy Alejandro", "aca Mati") para vincular un cupo ya cargado en la lista
+  const matchReclamoNombre = texto.match(
+    /^(?:(?:hola|che|buenas)[,\s]+)?(?:(?:yo\s+)?soy|ac[aá](?:\s+est[aá])?|presente|listo)?\s*([a-záéíóúñA-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ\s]{1,28})[\s!.]*$/i
+  );
+  if (matchReclamoNombre?.[1]) {
+    const nombreCand = matchReclamoNombre[1].trim();
+    const palabras = nombreCand.split(/\s+/);
+    if (palabras.length <= 3) {
+      const reclamado = await reclamarSlotInvitadoSiCoincide({
+        telefono: ctx.telefono,
+        whatsappLid: ctx.whatsappLid,
+        nombresCandidatos: [nombreCand, ctx.pushName],
+      });
+      if (reclamado) {
+        try {
+          await ctx.sock.sendMessage(ctx.remoteJid, {
+            react: {
+              text: reclamado.inscripcion.estado_pago === 'pagado' ? '✅' : '⚽',
+              key: ctx.msg.key,
+            },
+          });
+        } catch {
+          // Ignorar
+        }
+
+        const senderKey = ctx.telefono || ctx.whatsappLid || ctx.privateReplyJid;
+        const yaNotificados = await getSenaNotifiedCount(
+          reclamado.partido.id,
+          senderKey
+        );
+        if (reclamado.inscripcion.estado_pago === 'pendiente' && yaNotificados === 0) {
+          const dmTexto = formatearDmDatosPago({
+            nombreJugador: reclamado.inscripcion.jugador.nombre,
+            partido: reclamado.partido,
+            posicion: reclamado.posicion,
+          });
+          await ctx.sendTrackedMessage(ctx.privateReplyJid, dmTexto).catch(() => {});
+          await ctx.sendTrackedMessage(ctx.privateReplyJid, env.ALIAS_PAGO).catch(() => {});
+          await incrementSenaNotifiedCount(reclamado.partido.id, senderKey, 1);
+        }
+        return true;
+      }
+    }
   }
 
   // 6. Lectura profunda de contexto con Fulbi IA (últimos 40 mensajes del grupo)
