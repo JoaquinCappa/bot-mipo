@@ -1,3 +1,8 @@
+export function esTelefonoPlaceholder(input?: string | null): boolean {
+  if (!input) return false;
+  return input.startsWith('invitado_') || input.startsWith('lid_');
+}
+
 /**
  * Normaliza un JID o número telefónico a dígitos puros E.164 sin '+'
  * Ej: "5492615551234:14@s.whatsapp.net" -> "5492615551234"
@@ -6,6 +11,16 @@ export function normalizarTelefono(input: string): string {
   const withoutDomain = input.split('@')[0] ?? input;
   const withoutDevice = withoutDomain.split(':')[0] ?? withoutDomain;
   return withoutDevice.replace(/\D/g, '');
+}
+
+/**
+ * Conserva identificadores placeholder internos ("invitado_...", "lid_...") sin quitarles el prefijo
+ * y normaliza a dígitos cualquier teléfono o JID real.
+ */
+export function normalizarClaveTelefono(input: string): string {
+  const trimmed = input.trim();
+  if (esTelefonoPlaceholder(trimmed)) return trimmed;
+  return normalizarTelefono(trimmed);
 }
 
 /**

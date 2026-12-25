@@ -409,14 +409,20 @@ export function isPlayerInGroup(params: {
   }
 
   // Para anotados por nombre / invitados sin teléfono aún: verificar si ese nombre figura en los miembros conocidos del grupo
+  const namedRecords = idx.records.filter((r) => Boolean(r.name));
   const queryNorm = normNombre(params.nombre);
   if (queryNorm) {
-    const nameMatch = idx.records.some(
-      (r) => r.name && matchesMemberName(r.name, queryNorm)
+    const nameMatch = namedRecords.some((r) =>
+      matchesMemberName(r.name!, queryNorm)
     );
     if (nameMatch) {
       return true;
     }
+  }
+
+  // Si WhatsApp todavía no entregó los nombres de contacto del grupo, no marcar falso negativo
+  if (namedRecords.length === 0) {
+    return null;
   }
 
   return false;

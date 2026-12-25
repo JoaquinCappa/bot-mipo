@@ -189,6 +189,11 @@ export function InscriptosTable({
                             No está en el grupo
                           </span>
                         )}
+                        {insc.en_grupo === null && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-600">
+                            Sin tel. en grupo
+                          </span>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5">
                         <span>{formatTelefonoDisplay(insc.jugador.telefono)}</span>

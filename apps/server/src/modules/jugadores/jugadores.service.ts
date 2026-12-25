@@ -8,7 +8,11 @@ import {
 } from '@mi-potrero/shared';
 import { prisma } from '../../db/prisma.js';
 import { DomainError } from '../../utils/errors.js';
-import { normalizarLid, normalizarTelefono } from '../../utils/phone.js';
+import {
+  esTelefonoPlaceholder,
+  normalizarClaveTelefono,
+  normalizarLid,
+} from '../../utils/phone.js';
 
 type DbClient = PrismaClient | Prisma.TransactionClient;
 
@@ -70,7 +74,7 @@ export async function buscarJugadorPorIdentidad(
   params: { telefono?: string | null; whatsappLid?: string | null },
   db: DbClient = prisma
 ): Promise<Jugador | null> {
-  const cleanPhone = params.telefono ? normalizarTelefono(params.telefono) : '';
+  const cleanPhone = params.telefono ? normalizarClaveTelefono(params.telefono) : '';
   const cleanLid = normalizarLid(params.whatsappLid);
 
   if (cleanPhone) {
@@ -89,7 +93,7 @@ export async function buscarJugadorPorIdentidad(
   if (cleanLid) {
     const byLid = await db.jugador.findUnique({ where: { whatsapp_lid: cleanLid } });
     if (byLid) {
-      if (cleanPhone && byLid.telefono.startsWith('lid_')) {
+      if (cleanPhone && !esTelefonoPlaceholder(cleanPhone) && byLid.telefono.startsWith('lid_')) {
         return db.jugador.update({
           where: { id: byLid.id },
           data: { telefono: cleanPhone },
@@ -112,7 +116,7 @@ export async function findOrCreateJugador(
   },
   db: DbClient = prisma
 ): Promise<{ jugador: Jugador; creado: boolean }> {
-  const cleanPhone = params.telefono ? normalizarTelefono(params.telefono) : '';
+  const cleanPhone = params.telefono ? normalizarClaveTelefono(params.telefono) : '';
   const cleanLid = normalizarLid(params.whatsappLid);
 
   if (!cleanPhone && !cleanLid) {
